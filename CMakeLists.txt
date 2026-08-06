@@ -10,7 +10,7 @@ set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 # Target recent NVIDIA architectures (adjust if needed). 89 = Ada (RTX 40 series)
-set(CMAKE_CUDA_ARCHITECTURES 89)
+set(CMAKE_CUDA_ARCHITECTURES 86)
 
 # Use static MSVC runtime (/MT for Release, /MTd for Debug)
 # Requires CMake >= 3.15; this project requires 3.24 at top, so it's safe.

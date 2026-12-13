@@ -28,7 +28,9 @@ jobs:
         with:
           cuda: ${{ env.CUDA_VERSION }}
           method: 'network'
-          sub-packages: '["nvcc","cudart","cudart_dev"]'
+          sub-packages: '["nvcc","cudart"]'
+          use-github-cache: false
+          use-local-cache: false
 
       - name: Check toolchain
         run: |

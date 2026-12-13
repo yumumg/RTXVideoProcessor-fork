@@ -12,6 +12,9 @@ struct PipelineConfig
     bool debug = false;
     bool cpuOnly = false;
     bool ffCompatible = false;
+    bool isImageMode = false;
+    bool hasExplicitThdr = false;
+    int imageQuality = 95;
 
     char *outputPath = nullptr;
 

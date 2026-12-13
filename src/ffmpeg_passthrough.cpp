@@ -161,8 +161,19 @@ bool passthrough_required(int argc, char **argv)
         return false;
 
     // Check for supported input/output formats
-    bool input_looks_supported = (argc > 1) && (endsWith(argv[1], ".mp4") || endsWith(argv[1], ".mkv"));
-    bool output_looks_supported = (argc > 2) && (endsWith(argv[2], ".mp4") || endsWith(argv[2], ".mkv") || endsWith(argv[2], ".m3u8"));
+    bool input_looks_supported = (argc > 1) && (endsWith(argv[1], ".mp4") || endsWith(argv[1], ".mkv") || is_image_path(argv[1]));
+    bool output_looks_supported = (argc > 2) && (endsWith(argv[2], ".mp4") || endsWith(argv[2], ".mkv") || endsWith(argv[2], ".m3u8") || is_image_path(argv[2]));
+
+    // Check if any argument is an image file
+    for (int i = 1; i < argc; ++i)
+    {
+        if (is_image_path(argv[i]))
+        {
+            input_looks_supported = true;
+            output_looks_supported = true;
+            break;
+        }
+    }
 
     // Check for special features that we support
     bool requests_hls_muxer = false;

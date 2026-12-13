@@ -114,18 +114,23 @@ static bool get_env_bool(const char *name, bool default_value)
 void print_help(const char *argv0)
 {
     fprintf(stderr, "RTXVideoProcessor build %s\n", BUILD_VERSION);
-    fprintf(stderr, "Usage: %s input output.{mp4|mkv|m3u8|-} [options]\n", argv0);
+    fprintf(stderr, "Usage:\n");
+    fprintf(stderr, "  Video: %s input output.{mp4|mkv|m3u8|-} [options]\n", argv0);
+    fprintf(stderr, "  Image: %s input.{png|jpg|bmp|webp} output.{png|jpg|bmp} [options]\n", argv0);
     fprintf(stderr, "\nInput can be:\n");
-    fprintf(stderr, "  - Local file: input.mp4, input.mkv\n");
+    fprintf(stderr, "  - Local video file: input.mp4, input.mkv\n");
+    fprintf(stderr, "  - Local image file: input.png, input.jpg, input.bmp, input.webp\n");
     fprintf(stderr, "  - HTTP/HTTPS URL: http://example.com/video.mp4\n");
     fprintf(stderr, "  - RTMP/RTSP stream: rtmp://server/stream\n");
     fprintf(stderr, "\nOutput can be:\n");
-    fprintf(stderr, "  - Local file: output.mp4, output.mkv, output.m3u8\n");
+    fprintf(stderr, "  - Local video file: output.mp4, output.mkv, output.m3u8\n");
+    fprintf(stderr, "  - Local image file: output.png, output.jpg, output.bmp\n");
     fprintf(stderr, "  - Stdout pipe: - or pipe:1\n");
     fprintf(stderr, "\nOptions:\n");
     fprintf(stderr, "  -v, --verbose Enable verbose logging\n");
     fprintf(stderr, "  -d, --debug Enable debug logging\n");
     fprintf(stderr, "  --cpu         Bypass GPU for video processing pipeline other than RTX processing\n");
+    fprintf(stderr, "  -q, --quality <1-100> Set JPEG output quality, default 95\n");
     fprintf(stderr, "\nVSR options:\n");
     fprintf(stderr, "  --no-vsr          Disable VSR (env: RTX_NO_VSR=1)\n");
     fprintf(stderr, "  --vsr-quality     Set VSR quality, default 4 (env: RTX_VSR_QUALITY)\n");
@@ -740,6 +745,21 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
             if (!cfg->rtxCfg.enableVSR)
                 LOG_WARN("Both VSR & THDR are disabled, bypassing RTX evaluate");
             cfg->rtxCfg.enableTHDR = false;
+            cfg->hasExplicitThdr = true;
+        }
+        else if (arg == "--thdr" || arg == "--enable-thdr")
+        {
+            cfg->rtxCfg.enableTHDR = true;
+            cfg->hasExplicitThdr = true;
+        }
+        else if (arg == "--quality" || arg == "-q")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "%s requires an integer quality argument (1-100)\n", arg.c_str());
+                exit(1);
+            }
+            cfg->imageQuality = std::stoi(argv[++i]);
         }
         else if (arg == "--thdr-contrast")
         {
@@ -897,6 +917,7 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
         }
         // Detect output path: file extensions or pipe/stdout
         if (endsWith(arg, ".m3u8") || endsWith(arg, ".mp4") || endsWith(arg, ".mkv") ||
+            is_image_path(arg) ||
             arg == "-" || arg == "pipe:" || arg == "pipe:1")
         {
             cfg->outputPath = argv[i];
@@ -1131,6 +1152,25 @@ static void parse_simple_mode(int argc, char **argv, PipelineConfig *cfg)
             if (!cfg->rtxCfg.enableVSR)
                 LOG_WARN("Both VSR & THDR are disabled, bypassing RTX evaluate");
             cfg->rtxCfg.enableTHDR = false;
+            cfg->hasExplicitThdr = true;
+        }
+        else if (arg == "--thdr" || arg == "--enable-thdr")
+        {
+            cfg->rtxCfg.enableTHDR = true;
+            cfg->hasExplicitThdr = true;
+        }
+        else if (arg == "--quality" || arg == "-q")
+        {
+            if (i + 1 < argc)
+            {
+                cfg->imageQuality = std::stoi(argv[++i]);
+            }
+            else
+            {
+                fprintf(stderr, "Missing argument for %s\n", arg.c_str());
+                print_help(argv[0]);
+                exit(1);
+            }
         }
         else if (arg == "--thdr-contrast")
         {
@@ -1392,5 +1432,13 @@ void parse_arguments(int argc, char **argv, PipelineConfig *cfg)
     {
         // Simple mode (positional input/output)
         parse_simple_mode(argc, argv, cfg);
+    }
+
+    // Detect if image processing mode should be active
+    bool inputIsImage = !cfg->inputPaths.empty() && is_image_path(cfg->inputPaths[0]);
+    bool outputIsImage = cfg->outputPath && is_image_path(cfg->outputPath);
+    if (inputIsImage || outputIsImage)
+    {
+        cfg->isImageMode = true;
     }
 }

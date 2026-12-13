@@ -57,6 +57,7 @@ extern "C"
 #include "input_config.h"
 #include "output_config.h"
 #include "utils.h"
+#include "image_processor.h"
 
 // Compatibility for older FFmpeg versions
 #ifndef AV_FRAME_FLAG_KEY
@@ -1271,6 +1272,11 @@ int main(int argc, char **argv)
     PipelineConfig cfg;
 
     parse_arguments(argc, argv, &cfg);
+
+    if (cfg.isImageMode)
+    {
+        return run_image_pipeline(cfg);
+    }
 
     // FFmpeg log level is now set dynamically in run_pipeline() based on cfg.verbose/debug
 

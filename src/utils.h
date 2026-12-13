@@ -12,3 +12,6 @@ std::string lowercase_copy(const std::string &s);
 
 // Check if output path is a pipe (-, pipe:, pipe:1, etc.)
 bool is_pipe_output(const char *path);
+
+// Check if a path corresponds to a supported image file
+bool is_image_path(const std::string &path);

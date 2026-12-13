@@ -30,3 +30,19 @@ bool is_pipe_output(const char *path)
            (std::strcmp(path, "pipe:1") == 0) ||
            (std::strncmp(path, "pipe:", 5) == 0);
 }
+
+// Check if a path corresponds to a supported image file
+bool is_image_path(const std::string &path)
+{
+    if (path.empty())
+        return false;
+    std::string lower = lowercase_copy(path);
+    return endsWith(lower, ".png") ||
+           endsWith(lower, ".jpg") ||
+           endsWith(lower, ".jpeg") ||
+           endsWith(lower, ".bmp") ||
+           endsWith(lower, ".webp") ||
+           endsWith(lower, ".tga") ||
+           endsWith(lower, ".tif") ||
+           endsWith(lower, ".tiff");
+}

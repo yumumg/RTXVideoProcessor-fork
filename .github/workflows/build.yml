@@ -32,6 +32,55 @@ jobs:
           use-github-cache: false
           use-local-cache: false
 
+      - name: Setup CUDA MSBuild Integration for Visual Studio
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:CUDA_PATH) {
+            $env:CUDA_PATH = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8"
+          }
+          Write-Host "CUDA_PATH: $env:CUDA_PATH"
+          $cudaExt = "$env:CUDA_PATH\extras\visual_studio_integration\MSBuildExtensions"
+          if (-not (Test-Path $cudaExt)) {
+            Write-Warning "MSBuildExtensions not found at $cudaExt, searching CUDA root..."
+            $foundExt = Get-ChildItem -Path $env:CUDA_PATH -Recurse -Directory -Filter "MSBuildExtensions" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($foundExt) {
+              $cudaExt = $foundExt.FullName
+              Write-Host "Found MSBuildExtensions at: $cudaExt"
+            } else {
+              throw "Could not locate CUDA MSBuildExtensions folder under $env:CUDA_PATH"
+            }
+          }
+          Write-Host "CUDA MSBuild extensions files:"
+          Get-ChildItem $cudaExt | Select-Object Name
+
+          $vsRoots = @(
+            "C:\Program Files\Microsoft Visual Studio\2022\Enterprise",
+            "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
+            "C:\Program Files\Microsoft Visual Studio\2022\Community",
+            "C:\Program Files\Microsoft Visual Studio\2022\Professional"
+          )
+          $copied = $false
+          foreach ($vs in $vsRoots) {
+            $dest = "$vs\MSBuild\Microsoft\VC\v170\BuildCustomizations"
+            if (Test-Path (Split-Path $dest)) {
+              New-Item -ItemType Directory -Force -Path $dest | Out-Null
+              Write-Host "Copying CUDA MSBuild extensions to $dest"
+              Copy-Item "$cudaExt\*" $dest -Force
+              $copied = $true
+            }
+          }
+          if (-not $copied) {
+            $foundDirs = Get-ChildItem -Path "C:\Program Files\Microsoft Visual Studio\2022", "C:\Program Files (x86)\Microsoft Visual Studio\2022" -Recurse -Directory -Filter "BuildCustomizations" -ErrorAction SilentlyContinue
+            foreach ($dir in $foundDirs) {
+              Write-Host "Copying CUDA MSBuild extensions to: $($dir.FullName)"
+              Copy-Item -Path "$cudaExt\*" -Destination $dir.FullName -Force
+              $copied = $true
+            }
+          }
+          if (-not $copied) {
+            throw "No Visual Studio BuildCustomizations directory found."
+          }
+
       - name: Check toolchain
         run: |
           $ErrorActionPreference = 'Stop'

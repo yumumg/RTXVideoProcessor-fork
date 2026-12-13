@@ -64,6 +64,7 @@ jobs:
 
       - name: Download NVIDIA SDKs
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           RTX_VIDEO_SDK_URL: ${{ vars.RTX_VIDEO_SDK_URL }}
           VIDEO_CODEC_SDK_URL: ${{ vars.VIDEO_CODEC_SDK_URL }}
         run: |
@@ -75,25 +76,40 @@ jobs:
               [string]$VariableName,
               [string]$AssetName
             )
-            $url = (Get-Item "env:$VariableName" -ErrorAction SilentlyContinue).Value
-            if (-not $url) {
-              Write-Host "Variable $VariableName is empty, trying same-repo latest release asset $AssetName ..."
-              $headers = @{
-                Authorization = "Bearer $env:GITHUB_TOKEN"
-                'User-Agent'   = 'gha'
-              }
-              $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/latest"
-              $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
-              if (-not $asset) {
-                throw "$AssetName could not be found in the latest release. Either set the repository variable $VariableName to a direct download URL of the SDK archive, or upload the SDK archive as a release asset named '$AssetName' in this repository."
-              }
-              $url = $asset.browser_download_url
-            }
-            Write-Host "Downloading $Name from $url"
             $destDir = Join-Path (Join-Path $env:GITHUB_WORKSPACE '.ci') 'sdks'
             New-Item -ItemType Directory -Force -Path $destDir | Out-Null
-            $archive = Join-Path $destDir "$Name.$([System.IO.Path]::GetExtension([Uri]::new($url).AbsolutePath))"
-            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+            $archive = Join-Path $destDir "$Name.zip"
+
+            $url = (Get-Item "env:$VariableName" -ErrorAction SilentlyContinue).Value
+            if ($url) {
+              Write-Host "Downloading $Name from variable URL..."
+              Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+            }
+            else {
+              Write-Host "Variable $VariableName is empty; downloading $AssetName from the latest release of $env:GITHUB_REPOSITORY ..."
+              $apiHeaders = @{
+                Authorization = "Bearer $env:GITHUB_TOKEN"
+                'User-Agent'   = 'gha'
+                Accept         = 'application/vnd.github+json'
+              }
+              $release = Invoke-RestMethod -Headers $apiHeaders -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/latest"
+              $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+              if (-not $asset) {
+                throw "Release asset '$AssetName' was not found in the latest release. Upload it as $AssetName (Settings > Releases > Edit > attach files), or set the repository variable $VariableName to a direct download URL of the SDK archive."
+              }
+              $dlHeaders = @{
+                Authorization = "Bearer $env:GITHUB_TOKEN"
+                'User-Agent'   = 'gha'
+                Accept         = 'application/octet-stream'
+              }
+              Invoke-WebRequest -Uri $asset.url -OutFile $archive -Headers $dlHeaders -UseBasicParsing
+            }
+
+            if (-not (Test-Path $archive) -or (Get-Item $archive).Length -lt 10000) {
+              throw "Download of $Name failed or produced an empty file. Check the URL/asset and try again."
+            }
+
+            Write-Host "Downloaded $Name: $((Get-Item $archive).Length) bytes"
             $extractDir = Join-Path $destDir $Name
             New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
             Write-Host "Extracting $archive ..."

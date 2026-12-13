@@ -37,7 +37,7 @@ struct PipelineConfig
     bool noScenecut = false;  // Disable scene detection (-no-scenecut)
     bool forcedIdr = false;   // Force IDR frames (-forced-idr)
 
-    int targetBitrateMultiplier;
+    double targetBitrateMultiplier = 2.0;
     int64_t targetBitrate = -1;     // Target bitrate override (-1 = auto)
     int64_t maxBitrate = -1;        // VBR max bitrate (-1 = 3x target)
 

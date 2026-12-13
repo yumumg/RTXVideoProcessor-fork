@@ -1,12 +1,15 @@
 #include "input_config.h"
+#include "color_utils.h"
 #include "logger.h"
 #include "audio_config.h"
 
+#include <cmath>
 #include <cstring>
 
 extern "C"
 {
 #include <libavutil/avutil.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/rational.h>
 }
 
@@ -23,33 +26,71 @@ bool is_network_input(const char *input)
             std::strncmp(input, "udp://", 6) == 0);
 }
 
-// Configure input HDR detection and reopen with P010 if needed
+// Configure input HDR & 10-bit detection without closing/reopening input
 bool configure_input_hdr_detection(PipelineConfig &cfg, InputContext &in)
 {
-    // Detect HDR content and disable THDR if input is already HDR
     bool inputIsHDR = false;
+    bool inputIs10Bit = false;
+
     if (in.vst && in.vst->codecpar)
     {
+        AVPixelFormat pixFmt = (AVPixelFormat)in.vst->codecpar->format;
+        inputIs10Bit = is_10bit_or_higher_pix_fmt(pixFmt);
+        if (!inputIs10Bit && in.vdec)
+        {
+            inputIs10Bit = is_10bit_or_higher_pix_fmt(in.vdec->sw_pix_fmt) ||
+                           is_10bit_or_higher_pix_fmt(in.vdec->pix_fmt);
+        }
+        cfg.rtxCfg.inputIs10Bit = inputIs10Bit;
+
         AVColorTransferCharacteristic trc = in.vst->codecpar->color_trc;
         AVColorPrimaries primaries = in.vst->codecpar->color_primaries;
+        AVColorSpace colorspace = in.vst->codecpar->color_space;
+        AVColorRange colorRange = in.vst->codecpar->color_range;
 
-        // Log what we found for debugging
-        LOG_DEBUG("Input stream color properties: trc=%d, primaries=%d, colorspace=%d",
-                  trc, primaries, in.vst->codecpar->color_space);
+        LOG_DEBUG("Input stream color properties: trc=%d, primaries=%d, colorspace=%d, range=%d, 10bit=%d",
+                  trc, primaries, colorspace, colorRange, inputIs10Bit ? 1 : 0);
 
         // Primary detection: transfer characteristic (most reliable for HDR)
-        inputIsHDR = (trc == AVCOL_TRC_SMPTE2084) ||  // PQ (HDR10)
-                     (trc == AVCOL_TRC_ARIB_STD_B67); // HLG (Hybrid Log-Gamma)
+        inputIsHDR = (trc == AVCOL_TRC_SMPTE2084) ||  // PQ (HDR10 / DV)
+                     (trc == AVCOL_TRC_ARIB_STD_B67); // HLG
 
-        // Fallback: if trc is unspecified but primaries indicate HDR
-        if (!inputIsHDR && trc == AVCOL_TRC_UNSPECIFIED)
+        // Inspect stream side data for HDR10/Dolby Vision metadata (handles unspecified trc & DV Profile 5 warning)
+        bool hasHdrSideData = false;
+        for (int i = 0; i < in.vst->codecpar->nb_coded_side_data; ++i)
         {
-            // BT.2020 primaries often indicate HDR content
-            if (primaries == AVCOL_PRI_BT2020)
+            const AVPacketSideData *sd = &in.vst->codecpar->coded_side_data[i];
+            if (sd->type == AV_PKT_DATA_MASTERING_DISPLAY_METADATA ||
+                sd->type == AV_PKT_DATA_CONTENT_LIGHT_LEVEL)
             {
-                LOG_DEBUG("Transfer unspecified but BT.2020 primaries detected, checking for HDR side data...");
-                // Don't assume HDR just from primaries - wait for actual frame decoding
+                hasHdrSideData = true;
             }
+            else if (sd->type == AV_PKT_DATA_DOVI_CONF)
+            {
+                hasHdrSideData = true;
+                if (sd->data && sd->size >= sizeof(AVDOVIDecoderConfigurationRecord))
+                {
+                    const auto *dovi = (const AVDOVIDecoderConfigurationRecord *)sd->data;
+                    if (dovi->dv_profile == 5)
+                    {
+                        LOG_WARN("Dolby Vision Profile 5 (IPTPQc2) detected! Standard YUV BT.2020 conversion "
+                                 "and NVENC cannot preserve Profile 5 colorspace or DV RPU.");
+                    }
+                    else
+                    {
+                        LOG_WARN("Dolby Vision Profile %u detected: base HDR10 layer will be preserved, "
+                                 "but NVENC does not encode DV RPU dynamic metadata.",
+                                 (unsigned)dovi->dv_profile);
+                    }
+                }
+            }
+        }
+
+        // Secondary detection when transfer characteristic is unspecified in container
+        if (!inputIsHDR && trc == AVCOL_TRC_UNSPECIFIED && hasHdrSideData)
+        {
+            LOG_INFO("Transfer characteristic unspecified, but HDR mastering/CLL/DV side data found; treating input as HDR.");
+            inputIsHDR = true;
         }
     }
 
@@ -58,40 +99,47 @@ bool configure_input_hdr_detection(PipelineConfig &cfg, InputContext &in)
         if (cfg.rtxCfg.enableTHDR)
         {
             LOG_INFO("Input content is HDR (transfer characteristic: %s). Disabling THDR to preserve HDR metadata.",
-                     in.vst->codecpar->color_trc == AVCOL_TRC_SMPTE2084 ? "PQ/HDR10" : "HLG");
+                     (in.vst && in.vst->codecpar && in.vst->codecpar->color_trc == AVCOL_TRC_ARIB_STD_B67)
+                         ? "HLG"
+                         : "PQ/HDR10");
             cfg.rtxCfg.enableTHDR = false;
         }
-
-        // Reopen input with P010 preference for HDR content
-        close_input(in);
-        InputOpenOptions inputOpts;
-        inputOpts.fflags = cfg.fflags;
-        inputOpts.preferP010ForHDR = true;
-        inputOpts.seekTime = cfg.seekTime;
-        inputOpts.noAccurateSeek = cfg.noAccurateSeek;
-        inputOpts.seek2any = cfg.seek2any;
-        inputOpts.seekTimestamp = cfg.seekTimestamp;
-        inputOpts.enableErrorConcealment = !cfg.ffCompatible;
-        inputOpts.flushOnSeek = false;
-        open_input(cfg.inputPaths.empty() ? nullptr : cfg.inputPaths[0].c_str(), in, &inputOpts);
-        LOG_INFO("Configured decoder for P010 output to preserve full 10-bit HDR pipeline");
+        // NOTE: Do NOT close & reopen input here! FFmpeg NVDEC automatically negotiates
+        // properly aligned P010LE hardware frames for 10-bit streams without reopening connections.
+        LOG_INFO("HDR input detected: preserving 10-bit HDR pipeline (no input reopen)");
+    }
+    else if (inputIs10Bit && !cfg.rtxCfg.enableTHDR)
+    {
+        LOG_INFO("10-bit SDR input detected (THDR disabled): preserving full 10-bit Main10 pipeline");
     }
 
     return inputIsHDR;
 }
 
-// Auto-disable VSR for high-resolution inputs
+// Auto-disable VSR only when upscaling inputs that exceed 4K or would exceed HEVC 8K hardware limits
 void configure_vsr_auto_disable(PipelineConfig &cfg, const InputContext &in)
 {
-    if (cfg.rtxCfg.enableVSR)
+    if (!cfg.rtxCfg.enableVSR)
+        return;
+
+    // Never auto-disable 1x AI repair/de-artifacting mode (--scale 1.0)
+    if (cfg.rtxCfg.scaleFactor <= 1.05f)
+        return;
+
+    int w = in.vdec->width;
+    int h = in.vdec->height;
+    int dstW = (int)std::round((double)w * cfg.rtxCfg.scaleFactor);
+    int dstH = (int)std::round((double)h * cfg.rtxCfg.scaleFactor);
+
+    // Disable upscaling if source is already strictly larger than 4K (e.g. 5K/6K/8K)
+    // or if target dimensions exceed NVENC HEVC 8K limits (8192x8192, max 8K UHD 7680x4320 / 4320x7680)
+    bool gt4k = (w > 3840 && h > 2160) || (w > 2160 && h > 3840);
+    bool exceeds8k = (dstW > 8192 || dstH > 8192 || (int64_t)dstW * dstH > 8192LL * 4320LL);
+    if (gt4k || exceeds8k)
     {
-        bool ge4k = (in.vdec->width > 3840 && in.vdec->height > 2160) ||
-                       (in.vdec->width > 2160 && in.vdec->height > 3840);
-        if (ge4k)
-        {
-            LOG_INFO("Input resolution is %dx%d (>=4k). Disabling VSR.", in.vdec->width, in.vdec->height);
-            cfg.rtxCfg.enableVSR = false;
-        }
+        LOG_INFO("Input %dx%d with scale %.2fx (target %dx%d) exceeds VSR/8K upscale threshold; disabling VSR.",
+                 w, h, cfg.rtxCfg.scaleFactor, dstW, dstH);
+        cfg.rtxCfg.enableVSR = false;
     }
 }
 

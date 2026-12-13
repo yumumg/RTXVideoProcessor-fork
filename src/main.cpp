@@ -45,6 +45,7 @@ extern "C"
 
 #include <cuda_runtime.h>
 
+#include "color_utils.h"
 #include "ffmpeg_utils.h"
 #include "rtx_processor.h"
 #include "frame_pool.h"
@@ -112,47 +113,15 @@ static inline void encode_and_write(AVCodecContext *enc,
     }
 }
 
-// Helper function for frame buffer and context initialization
+// Helper function for frame buffer initialization
 static void initialize_frame_buffers_and_contexts(bool use_cuda_path, int dstW, int dstH,
-                                                  CudaFramePool &cuda_pool, SwsContext *&sws_to_p010,
-                                                  FramePtr &bgra_frame, FramePtr &p010_frame,
-                                                  const InputContext &in, const OutputContext &out)
+                                                  CudaFramePool &cuda_pool,
+                                                  const OutputContext &out)
 {
     if (use_cuda_path)
     {
-        // Initialize CUDA frame pool for GPU path
-        // Optimized to 8 frames for VRAM efficiency (reduced from 16)
-        // Balanced for all resolutions: 8K = ~792MB, 4K = ~200MB
-        // Sufficient for smooth operation while supporting 4K→8K upscaling within 12GB VRAM
-        const int POOL_SIZE = 8;
-        cuda_pool.initialize(out.venc->hw_frames_ctx, dstW, dstH, POOL_SIZE);
-    }
-    else
-    {
-        // Allocate CPU resources only when using CPU path
-        // CpuProcessor manages its own internal buffers, but these are needed for the main pipeline
-        p010_frame->format = AV_PIX_FMT_P010LE;
-        p010_frame->width = dstW;
-        p010_frame->height = dstH;
-        ff_check(av_frame_get_buffer(p010_frame.get(), 32), "alloc p010");
-
-        // CPU path colorspace for RGB(A)->P010
-        sws_to_p010 = sws_getContext(
-            dstW, dstH, AV_PIX_FMT_X2BGR10LE,
-            dstW, dstH, AV_PIX_FMT_P010LE,
-            SWS_BILINEAR, nullptr, nullptr, nullptr);
-        if (!sws_to_p010)
-            throw std::runtime_error("sws_to_p010 alloc failed");
-        const int *coeffs_bt2020 = sws_getCoefficients(SWS_CS_BT2020);
-        sws_setColorspaceDetails(sws_to_p010,
-                                 coeffs_bt2020, 1,
-                                 coeffs_bt2020, 0,
-                                 0, 1 << 16, 1 << 16);
-
-        bgra_frame->format = AV_PIX_FMT_RGBA;
-        bgra_frame->width = in.vdec->width;
-        bgra_frame->height = in.vdec->height;
-        ff_check(av_frame_get_buffer(bgra_frame.get(), 32), "alloc bgra");
+        // Lightweight CUDA frame wrapper backed directly by out.venc->hw_frames_ctx AVBufferPool
+        cuda_pool.initialize(out.venc->hw_frames_ctx, dstW, dstH);
     }
 }
 
@@ -165,7 +134,8 @@ static void initialize_rtx_processor(RTXProcessor &rtx, bool &rtx_init, bool use
         AVHWDeviceContext *devctx = (AVHWDeviceContext *)in.hw_device_ctx->data;
         AVCUDADeviceContext *cudactx = (AVCUDADeviceContext *)devctx->hwctx;
         CUcontext cu = cudactx->cuda_ctx;
-        if (!rtx.initializeWithContext(cu, cfg.rtxCfg, in.vdec->width, in.vdec->height))
+        cudaStream_t ffStream = cudactx->stream;
+        if (!rtx.initializeWithContext(cu, cfg.rtxCfg, in.vdec->width, in.vdec->height, ffStream))
         {
             std::string detail = rtx.lastError();
             if (detail.empty())
@@ -407,19 +377,22 @@ int run_pipeline(PipelineConfig cfg)
         auto last_update = start_time;
         const int update_interval_ms = 500; // Update progress every 500ms
 
-        // Prepare sws contexts (created on first decoded frame when actual format is known)
-
-        // A2R10G10B10 -> P010 for NVENC
-        // In this pipeline, the RTX output maps to A2R10G10B10; prefer doing P010 conversion on GPU when possible.
+        // Calculate output dimensions rounded to nearest even integer (matches RTXProcessor)
         float effScale = cfg.rtxCfg.enableVSR ? cfg.rtxCfg.scaleFactor : 1.0f;
-        int dstW = ((int)std::round(in.vdec->width * effScale) / 2) * 2;
-        int dstH = ((int)std::round(in.vdec->height * effScale) / 2) * 2;
-        SwsContext *sws_to_p010 = nullptr; // CPU fallback
+        int dstW = (int)std::max(2.0, std::round((double)in.vdec->width * effScale / 2.0) * 2.0);
+        int dstH = (int)std::max(2.0, std::round((double)in.vdec->height * effScale / 2.0) * 2.0);
         bool use_cuda_path = (in.vdec->hw_device_ctx != nullptr) && !cfg.cpuOnly;
+
+        // Calculate unified output bit-depth and colorimetry (single source of truth for encoder + kernels)
+        bool outputHDR = cfg.rtxCfg.enableTHDR || inputIsHDR;
+        bool output10Bit = outputHDR || cfg.rtxCfg.inputIs10Bit;
+        OutputColorSpec outColorSpec = resolve_output_color_spec(
+            in.vst->codecpar, inputIsHDR, cfg.rtxCfg.enableTHDR, cfg.rtxCfg.enableVSR, dstW, dstH);
 
         // Stage 6: Calculate output dimensions and setup muxer format
         LOG_VERBOSE("Processing path: %s", use_cuda_path ? "GPU (CUDA)" : "CPU");
-        LOG_VERBOSE("Output resolution: %dx%d (scale factor: %.2f)", dstW, dstH, effScale);
+        LOG_VERBOSE("Output resolution: %dx%d (scale factor: %.2f, 10bit=%d, matrix=%s)",
+                    dstW, dstH, effScale, output10Bit ? 1 : 0, color_matrix_name(outColorSpec.convParams.matrix));
         std::string muxer_name = (out.fmt && out.fmt->oformat && out.fmt->oformat->name)
                                      ? out.fmt->oformat->name
                                      : "";
@@ -433,11 +406,12 @@ int run_pipeline(PipelineConfig cfg)
                     muxer_name.empty() ? "unknown" : muxer_name.c_str());
 
         // Stage 7: Configure video encoder
-        AVBufferRef *enc_hw_frames = configure_video_encoder(cfg, in, out, inputIsHDR, use_cuda_path,
+        AVBufferRef *enc_hw_frames = configure_video_encoder(cfg, in, out, inputIsHDR, output10Bit,
+                                                             outColorSpec, use_cuda_path,
                                                              dstW, dstH, fr, hls_enabled, mux_is_isobmff);
 
         // Stage 8: Configure stream metadata and codec parameters
-        configure_stream_metadata(in, out, cfg, inputIsHDR, mux_is_isobmff, hls_enabled);
+        configure_stream_metadata(in, out, cfg, inputIsHDR, outColorSpec, mux_is_isobmff, hls_enabled);
         if (enc_hw_frames)
             av_buffer_unref(&enc_hw_frames);
 
@@ -445,11 +419,9 @@ int run_pipeline(PipelineConfig cfg)
         CudaFramePool cuda_pool;
         FramePtr frame(av_frame_alloc(), &av_frame_free_single);
         FramePtr swframe(av_frame_alloc(), &av_frame_free_single);
-        FramePtr bgra_frame(av_frame_alloc(), &av_frame_free_single);
-        FramePtr p010_frame(av_frame_alloc(), &av_frame_free_single);
+        FramePtr audio_frame(av_frame_alloc(), &av_frame_free_single);
 
-        initialize_frame_buffers_and_contexts(use_cuda_path, dstW, dstH, cuda_pool, sws_to_p010,
-                                              bgra_frame, p010_frame, in, out);
+        initialize_frame_buffers_and_contexts(use_cuda_path, dstW, dstH, cuda_pool, out);
 
         // Stage 10: Write muxer header
         bool isPipeOutput = is_pipe_output(cfg.outputPath);
@@ -457,10 +429,6 @@ int run_pipeline(PipelineConfig cfg)
 
         PacketPtr pkt(av_packet_alloc(), &av_packet_free_single);
         PacketPtr opkt(av_packet_alloc(), &av_packet_free_single);
-
-        const uint8_t *rtx_data = nullptr;
-        uint32_t rtxW = 0, rtxH = 0;
-        size_t rtxPitch = 0;
 
         // Progress display function - pre-allocate reusable buffers to avoid per-frame allocations
         constexpr int bar_width = 50;
@@ -540,23 +508,16 @@ int run_pipeline(PipelineConfig cfg)
 
         // Note: In COPYTS mode, each stream preserves its own timeline independently
 
-        // Calculate whether output should be HDR
-        bool outputHDR = cfg.rtxCfg.enableTHDR || inputIsHDR;
-
         // Build a processor abstraction for the loop
         std::unique_ptr<IProcessor> processor;
         if (use_cuda_path)
         {
-            processor = std::make_unique<GpuProcessor>(rtx, cuda_pool, in.vdec->colorspace, outputHDR, inputIsHDR);
+            processor = std::make_unique<GpuProcessor>(rtx, cuda_pool, in.vst->codecpar, outColorSpec, inputIsHDR);
         }
         else
         {
-            auto cpuProc = std::make_unique<CpuProcessor>(rtx, in.vdec->width, in.vdec->height, dstW, dstH);
-            // Create a modified config for CPU processor to ensure it uses HDR pixel formats when outputting HDR
-            RTXProcessConfig cpuConfig = cfg.rtxCfg;
-            cpuConfig.enableTHDR = outputHDR; // Use HDR pixel formats for both THDR and HDR input
-            cpuProc->setConfig(cpuConfig);
-            processor = std::move(cpuProc);
+            processor = std::make_unique<CpuProcessor>(rtx, in.vdec->width, in.vdec->height, dstW, dstH,
+                                                       in.vst->codecpar, outColorSpec, output10Bit, inputIsHDR);
         }
 
         // Initialize simplified timestamp manager - FFmpeg 8 compatible
@@ -675,6 +636,202 @@ int run_pipeline(PipelineConfig cfg)
             }
         }
 
+        const bool cfr_active = (cfg.vsync == "cfr" || cfg.vsync == "0");
+
+        // Shared handler for a single decoded video frame (used in both normal decode loop and EOF flush).
+        // Returns false if processing should stop immediately (e.g., -t duration limit reached).
+        auto handle_decoded_video_frame = [&]() -> bool
+        {
+            AVFrame *decframe = frame.get();
+
+            // Accurate seeking: Discard frames before seek target
+            int64_t frame_pts = (decframe->pts != AV_NOPTS_VALUE) ? decframe->pts : decframe->best_effort_timestamp;
+            if (in.seek_offset_us > 0 && !cfg.noAccurateSeek && !cfg.seek2any && frame_pts != AV_NOPTS_VALUE)
+            {
+                int64_t frame_time_us = av_rescale_q(frame_pts, in.vst->time_base, {1, AV_TIME_BASE});
+                if (frame_time_us < in.seek_offset_us)
+                {
+                    av_frame_unref(frame.get());
+                    return true;
+                }
+            }
+
+            // Duration limit: Stop processing when we've reached the requested duration
+            if (duration_us > 0 && frame_pts != AV_NOPTS_VALUE)
+            {
+                int64_t frame_time_us = av_rescale_q(frame_pts, in.vst->time_base, {1, 1000000});
+                int64_t reference_time_us = ts_config.output_seek_target_us > 0
+                                                ? ts_config.output_seek_target_us
+                                                : in.seek_offset_us;
+                int64_t elapsed_us = frame_time_us - reference_time_us;
+                if (elapsed_us >= duration_us)
+                {
+                    LOG_INFO("Reached duration limit: %.3fs (elapsed from %.3fs)",
+                             elapsed_us / 1000000.0, reference_time_us / 1000000.0);
+                    av_frame_unref(frame.get());
+                    return false;
+                }
+            }
+
+            // Output seeking: Drop frames until target reached BEFORE any GPU/CPU transfer or RTX work
+            if (ts_manager.shouldDropFrameForOutputSeek(decframe, in.vst->time_base))
+            {
+                av_frame_unref(frame.get());
+                return true;
+            }
+
+            // Determine timestamp / CFR frame repetition BEFORE running expensive RTX GPU processing!
+            // This avoids wasting GPU VSR/THDR compute on frames that CFR drops (e.g., 60->30 fps).
+            int64_t nb_frames = 1;
+            int64_t cfr_pts = AV_NOPTS_VALUE;
+            int64_t single_pts = AV_NOPTS_VALUE;
+            int64_t duration_ticks = 1;
+            bool use_cfr_multi = false;
+
+            if (cfr_active && ts_manager.cfrActive())
+            {
+                int64_t in_pts = (decframe->pts != AV_NOPTS_VALUE) ? decframe->pts : decframe->best_effort_timestamp;
+                if (in_pts == AV_NOPTS_VALUE)
+                {
+                    single_pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
+                    if (single_pts == AV_NOPTS_VALUE)
+                    {
+                        av_frame_unref(frame.get());
+                        return true;
+                    }
+                    int64_t tpf = av_rescale_q(1, av_inv_q(fr), out.venc->time_base);
+                    duration_ticks = (tpf > 0) ? tpf : 1;
+                }
+                else
+                {
+                    int64_t normalized_pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
+                    if (normalized_pts == AV_NOPTS_VALUE)
+                    {
+                        av_frame_unref(frame.get());
+                        return true;
+                    }
+
+                    AVFrame temp_frame = *decframe;
+                    temp_frame.pts = normalized_pts;
+                    temp_frame.time_base = out.venc->time_base;
+
+                    double cfr_duration = 0.0;
+                    nb_frames = ts_manager.cfrSync(&temp_frame, out.venc->time_base, out.venc->time_base,
+                                                   &cfr_pts, &cfr_duration);
+                    if (nb_frames == 0)
+                    {
+                        // Drop frame BEFORE GPU processing!
+                        av_frame_unref(frame.get());
+                        return true;
+                    }
+                    duration_ticks = (int64_t)llrint(cfr_duration);
+                    if (duration_ticks <= 0)
+                        duration_ticks = 1;
+                    use_cfr_multi = true;
+                }
+            }
+            else
+            {
+                single_pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
+                if (single_pts == AV_NOPTS_VALUE)
+                {
+                    av_frame_unref(frame.get());
+                    return true;
+                }
+                int64_t frame_duration;
+                if (decframe->duration > 0)
+                    frame_duration = av_rescale_q(decframe->duration, in.vst->time_base, out.venc->time_base);
+                else
+                    frame_duration = av_rescale_q(1, av_inv_q(fr), out.venc->time_base);
+                duration_ticks = (frame_duration > 0) ? frame_duration : 1;
+            }
+
+            // If decoder produced CUDA frame but processing path is CPU, transfer to SW and copy frame props!
+            if (decframe->format == AV_PIX_FMT_CUDA && !use_cuda_path)
+            {
+                if (!swframe)
+                    swframe.reset(av_frame_alloc());
+                av_frame_unref(swframe.get());
+                ff_check(av_hwframe_transfer_data(swframe.get(), decframe, 0), "hwframe transfer");
+                ff_check(av_frame_copy_props(swframe.get(), decframe), "copy hwframe props");
+                decframe = swframe.get();
+            }
+
+            // Run unified GPU/CPU processor (async GPU-only event sync, zero per-frame host stalls)
+            AVFrame *outFrame = nullptr;
+            if (!processor->process(decframe, outFrame))
+            {
+                throw std::runtime_error("Processor failed to produce output frame");
+            }
+
+            // Copy per-frame HDR side data + static HDR metadata fallback so NVENC emits HEVC SEI
+            copy_frame_hdr_side_data(decframe, outFrame, outputHDR ? out.vstream : nullptr);
+
+            processed_frames++;
+            show_progress();
+
+            if (use_cfr_multi)
+            {
+                AVRational cfr_tb = av_inv_q(fr);
+                for (int64_t i = 0; i < nb_frames; i++)
+                {
+                    outFrame->pts = av_rescale_q(cfr_pts + i, cfr_tb, out.venc->time_base);
+                    outFrame->duration = duration_ticks;
+                    encode_and_write(out.venc, out.vstream, out.fmt, out, outFrame, opkt, "send CFR frame to encoder");
+                }
+            }
+            else
+            {
+                outFrame->pts = single_pts;
+                outFrame->duration = duration_ticks;
+                encode_and_write(out.venc, out.vstream, out.fmt, out, outFrame, opkt, "send frame to encoder");
+            }
+
+            // Release our wrapper ref promptly so GPU surfaces return to AVBufferPool as soon as NVENC finishes
+            processor->releaseFrame();
+
+            av_frame_unref(frame.get());
+            if (swframe)
+                av_frame_unref(swframe.get());
+            return true;
+        };
+
+        // Shared handler for a single decoded audio frame (used in normal loop and EOF flush)
+        auto handle_decoded_audio_frame = [&](AVFrame *af, int audio_stream_idx)
+        {
+            AVStream *ast = in.fmt->streams[audio_stream_idx];
+
+            // Accurate seeking: Discard audio frames before seek target
+            int64_t audio_pts = (af->pts != AV_NOPTS_VALUE) ? af->pts : af->best_effort_timestamp;
+            if (in.seek_offset_us > 0 && !cfg.noAccurateSeek && !cfg.seek2any && audio_pts != AV_NOPTS_VALUE)
+            {
+                int64_t frame_time_us = av_rescale_q(audio_pts, ast->time_base, {1, AV_TIME_BASE});
+                if (frame_time_us < in.seek_offset_us)
+                    return;
+            }
+
+            // Output seeking: Discard audio frames before output seek target
+            if (!out.audio_output_seek_complete && ts_config.output_seek_target_us > 0 && audio_pts != AV_NOPTS_VALUE)
+            {
+                int64_t frame_time_us = av_rescale_q(audio_pts, ast->time_base, {1, AV_TIME_BASE});
+                if (frame_time_us < ts_config.output_seek_target_us)
+                {
+                    LOG_DEBUG("Dropping audio frame before output seek target: %.3fs < %.3fs",
+                              frame_time_us / 1000000.0, ts_config.output_seek_target_us / 1000000.0);
+                    return;
+                }
+                out.audio_output_seek_complete = true;
+                LOG_DEBUG("Audio output seeking complete: first frame at %.3fs",
+                          frame_time_us / 1000000.0);
+            }
+
+            af->time_base = ast->time_base;
+            if (!process_audio_frame_multi(af, audio_stream_idx, out))
+            {
+                LOG_WARN("Failed to process audio frame for stream %d", audio_stream_idx);
+            }
+        };
+
         int packet_count = 0;
         while (true)
         {
@@ -703,13 +860,24 @@ int run_pipeline(PipelineConfig cfg)
             av_packet_free(&raw_pkt);
             packet_count++;
 
-            // Audio/video sync handled by FFmpeg's muxer via output_ts_offset
-            // No manual baseline tracking needed - delegate to FFmpeg
-
             // Process packets by type
             if (pkt->stream_index == in.vstream)
             {
-                ff_check(avcodec_send_packet(in.vdec, pkt.get()), "send packet");
+                int send_ret = avcodec_send_packet(in.vdec, pkt.get());
+                while (send_ret == AVERROR(EAGAIN))
+                {
+                    int recv_ret = avcodec_receive_frame(in.vdec, frame.get());
+                    if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF)
+                        break;
+                    ff_check(recv_ret, "receive frame (drain before send)");
+                    if (!handle_decoded_video_frame())
+                    {
+                        av_packet_unref(pkt.get());
+                        goto done_processing;
+                    }
+                    send_ret = avcodec_send_packet(in.vdec, pkt.get());
+                }
+                ff_check(send_ret, "send packet");
                 av_packet_unref(pkt.get());
 
                 while (true)
@@ -719,212 +887,9 @@ int run_pipeline(PipelineConfig cfg)
                         break;
                     ff_check(ret, "receive frame");
 
-                    AVFrame *decframe = frame.get();
-
-                    // Accurate seeking: Discard frames before seek target (only if accurate seek is enabled)
-                    // When seeking to a timestamp, avformat_seek_file() seeks to the nearest keyframe BEFORE the target.
-                    // The decoder then outputs all frames from that keyframe onwards.
-                    // FFmpeg's default behavior (accurate_seek) is to decode but discard frames before the target.
-                    // Respect user's -noaccurate_seek or -seek2any flags - don't discard if they disabled accurate seeking.
-                    int64_t frame_pts = (decframe->pts != AV_NOPTS_VALUE) ? decframe->pts : decframe->best_effort_timestamp;
-                    if (in.seek_offset_us > 0 && !cfg.noAccurateSeek && !cfg.seek2any && frame_pts != AV_NOPTS_VALUE)
-                    {
-                        int64_t frame_time_us = av_rescale_q(frame_pts, in.vst->time_base, {1, AV_TIME_BASE});
-                        if (frame_time_us < in.seek_offset_us)
-                        {
-                            // Frame is before seek target - discard it (accurate seeking behavior)
-                            av_frame_unref(frame.get());
-                            continue;
-                        }
-                    }
-
-                    // Duration limit: Stop processing when we've reached the requested duration
-                    if (duration_us > 0 && frame_pts != AV_NOPTS_VALUE)
-                    {
-                        // Convert frame PTS to microseconds (reuse frame_pts from above)
-                        int64_t frame_time_us = av_rescale_q(frame_pts, in.vst->time_base, {1, 1000000});
-
-                        // Calculate elapsed time from start
-                        // FFmpeg behavior: With output seeking (-ss after -i), duration is measured from
-                        // the output seek point, not the input seek point. This ensures proper clip duration.
-                        int64_t reference_time_us = ts_config.output_seek_target_us > 0
-                                                     ? ts_config.output_seek_target_us
-                                                     : in.seek_offset_us;
-                        int64_t elapsed_us = frame_time_us - reference_time_us;
-
-                        // Stop when we exceed the duration limit
-                        if (elapsed_us >= duration_us)
-                        {
-                            LOG_INFO("Reached duration limit: %.3fs (elapsed from %.3fs)",
-                                     elapsed_us / 1000000.0, reference_time_us / 1000000.0);
-                            goto done_processing;
-                        }
-                    }
-
-                    FramePtr tmp(nullptr, &av_frame_free_single);
-                    bool frame_is_cuda = (decframe->format == AV_PIX_FMT_CUDA);
-                    if (frame_is_cuda && !use_cuda_path)
-                    {
-                        // Decoder produced CUDA but encoder path is CPU: transfer to SW
-                        if (!swframe)
-                            swframe.reset(av_frame_alloc());
-                        ff_check(av_hwframe_transfer_data(swframe.get(), decframe, 0), "hwframe transfer");
-                        decframe = swframe.get();
-                        frame_is_cuda = false;
-                    }
-
-                    // Output seeking: Drop frames until target reached (handled by TimestampManager)
-                    if (ts_manager.shouldDropFrameForOutputSeek(decframe, in.vst->time_base))
-                    {
-                        av_frame_unref(frame.get());
-                        if (swframe)
-                            av_frame_unref(swframe.get());
-                        continue;
-                    }
-
-                    // Use unified processor
-                    AVFrame *outFrame = nullptr;
-                    if (!processor->process(decframe, outFrame))
-                    {
-                        // Processing failed; no runtime fallback by design
-                        throw std::runtime_error("Processor failed to produce output frame");
-                    }
-
-                    // Copy HDR side data from decoded frame to output frame
-                    // Preserves HDR10+, Dolby Vision, and per-frame mastering metadata
-                    copy_frame_hdr_side_data(decframe, outFrame);
-
-                    // Update progress prior to encoding
-                    processed_frames++;
-                    show_progress();
-
-                    bool cfr_active = (cfg.vsync == "cfr" || cfg.vsync == "0");
-                    if (cfr_active && ts_manager.cfrActive())
-                    {
-                        // Obtain input PTS
-                        int64_t in_pts = (decframe->pts != AV_NOPTS_VALUE) ? decframe->pts : decframe->best_effort_timestamp;
-                        if (in_pts == AV_NOPTS_VALUE)
-                        {
-                            // Fallback to previous behavior when no input PTS is available
-                            outFrame->pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
-                            if (outFrame->pts == AV_NOPTS_VALUE)
-                            {
-                                av_frame_unref(frame.get());
-                                if (swframe)
-                                    av_frame_unref(swframe.get());
-                                continue;
-                            }
-                            // duration in CFR
-                            int64_t tpf = av_rescale_q(1, av_inv_q(fr), out.venc->time_base);
-                            if (tpf <= 0) tpf = 1;
-                            outFrame->duration = (int)tpf;
-
-                            // Encode current frame
-                            if (use_cuda_path)
-                                rtx.syncStream();
-                            encode_and_write(out.venc, out.vstream, out.fmt, out, outFrame, opkt, "send frame to encoder");
-                        }
-                        else
-                        {
-                            // CFR synchronization (FFmpeg-compliant delta-based approach)
-                            // IMPORTANT: Apply COPYTS baseline normalization BEFORE CFR sync
-                            // FFmpeg's CFR works with normalized timestamps (starting at 0), not raw input timestamps
-
-                            // First, get baseline-normalized PTS using deriveVideoPTS
-                            // This handles COPYTS baseline, output seeking, etc.
-                            int64_t normalized_pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
-                            if (normalized_pts == AV_NOPTS_VALUE)
-                            {
-                                av_frame_unref(frame.get());
-                                if (swframe)
-                                    av_frame_unref(swframe.get());
-                                continue;
-                            }
-
-                            // Create a temporary frame with normalized PTS for CFR sync
-                            // CFR sync needs to see timestamps starting at ~0, not raw input timeline
-                            AVFrame temp_frame = *decframe;
-                            temp_frame.pts = normalized_pts;
-                            temp_frame.time_base = out.venc->time_base;
-
-                            int64_t cfr_pts;  // PTS in CFR timebase (av_inv_q(framerate))
-                            double cfr_duration;
-                            int64_t nb_frames = ts_manager.cfrSync(&temp_frame, out.venc->time_base, out.venc->time_base, &cfr_pts, &cfr_duration);
-
-                            if (nb_frames == 0)
-                            {
-                                // Drop frame (delta < -1.1 or below threshold)
-                                av_frame_unref(frame.get());
-                                if (swframe)
-                                    av_frame_unref(swframe.get());
-                                continue;
-                            }
-
-                            // Calculate duration in encoder timebase ticks
-                            int64_t duration_ticks = (int64_t)llrint(cfr_duration);
-                            if (duration_ticks <= 0) duration_ticks = 1;
-
-                            // CFR timebase: 1 tick = 1 frame (e.g., 21/500 for 500/21 fps)
-                            AVRational cfr_tb = av_inv_q(fr);
-
-                            // Output nb_frames times (1 for normal, >1 for duplication)
-                            for (int64_t i = 0; i < nb_frames; i++)
-                            {
-                                // Convert from CFR timebase to encoder timebase
-                                // FFmpeg equivalently uses filter output tb = av_inv_q(framerate)
-                                int64_t encoder_pts = av_rescale_q(cfr_pts + i, cfr_tb, out.venc->time_base);
-                                outFrame->pts = encoder_pts;
-                                outFrame->duration = duration_ticks;
-
-                                if (use_cuda_path)
-                                    rtx.syncStream();
-                                encode_and_write(out.venc, out.vstream, out.fmt, out, outFrame, opkt, "send CFR frame to encoder");
-                            }
-                        }
-
-                        // COPYTS: Each stream preserves its own timeline independently
-                        // No shared baseline needed - tfdt is per-stream in fMP4
-
-                        // Done with frames (already encoded above)
-                        av_frame_unref(frame.get());
-                        if (swframe)
-                            av_frame_unref(swframe.get());
-                        continue; // Skip the generic encode path below
-                    }
-                    else
-                    {
-                        // Non-CFR: previous behavior
-                        outFrame->pts = ts_manager.deriveVideoPTS(decframe, in.vst->time_base, out.venc->time_base);
-                        if (outFrame->pts == AV_NOPTS_VALUE)
-                        {
-                            av_frame_unref(frame.get());
-                            if (swframe)
-                                av_frame_unref(swframe.get());
-                            continue;
-                        }
-
-                        // Set frame duration from framerate (FFmpeg-compliant behavior)
-                        // Prefer per-frame duration from decoder for VFR content, fallback to fixed duration
-                        int64_t frame_duration;
-                        if (decframe->duration > 0) {
-                            // Use decoder's per-frame duration (handles VFR correctly)
-                            frame_duration = av_rescale_q(decframe->duration, in.vst->time_base, out.venc->time_base);
-                        } else {
-                            // Fallback to fixed duration calculated from framerate
-                            frame_duration = av_rescale_q(1, av_inv_q(fr), out.venc->time_base);
-                        }
-                        if (frame_duration <= 0) frame_duration = 1;  // Safety clamp
-                        outFrame->duration = frame_duration;
-
-                        if (use_cuda_path)
-                            rtx.syncStream();
-                        encode_and_write(out.venc, out.vstream, out.fmt, out, outFrame, opkt, "send frame to encoder");
-                        av_frame_unref(frame.get());
-                        if (swframe)
-                            av_frame_unref(swframe.get());
-                    }
+                    if (!handle_decoded_video_frame())
+                        goto done_processing;
                 }
-                // Video packet fully processed, continue to next packet
                 continue;
             }
             else if (cfg.ffCompatible && out.audioConfig.enabled && pkt->stream_index < (int)out.stream_decisions.size() &&
@@ -933,7 +898,6 @@ int run_pipeline(PipelineConfig cfg)
                 // Capture stream index BEFORE unref (critical: packet data is invalid after unref)
                 int audio_stream_idx = pkt->stream_index;
 
-                // Find decoder for this stream
                 auto decoder_it = in.audio_decoders.find(audio_stream_idx);
                 if (decoder_it == in.audio_decoders.end())
                 {
@@ -949,7 +913,6 @@ int run_pipeline(PipelineConfig cfg)
                     ff_check(avcodec_send_packet(decoder, pkt.get()), "send audio packet");
                     av_packet_unref(pkt.get());
 
-                    FramePtr audio_frame(av_frame_alloc(), &av_frame_free_single);
                     while (true)
                     {
                         int ret = avcodec_receive_frame(decoder, audio_frame.get());
@@ -957,51 +920,7 @@ int run_pipeline(PipelineConfig cfg)
                             break;
                         ff_check(ret, "receive audio frame");
 
-                        // Get the audio stream for this packet
-                        AVStream *ast = in.fmt->streams[audio_stream_idx];
-
-                        // Accurate seeking: Discard audio frames before seek target (only if accurate seek enabled)
-                        int64_t audio_pts = (audio_frame->pts != AV_NOPTS_VALUE) ? audio_frame->pts : audio_frame->best_effort_timestamp;
-                        if (in.seek_offset_us > 0 && !cfg.noAccurateSeek && !cfg.seek2any && audio_pts != AV_NOPTS_VALUE)
-                        {
-                            int64_t frame_time_us = av_rescale_q(audio_pts, ast->time_base, {1, AV_TIME_BASE});
-                            if (frame_time_us < in.seek_offset_us)
-                            {
-                                // Audio frame is before seek target - discard it
-                                av_frame_unref(audio_frame.get());
-                                continue;
-                            }
-                        }
-
-                        // Output seeking: Discard audio frames before output seek target
-                        // This ensures audio and video segments have the same content range for proper A/V sync
-                        // Like video's TimestampManager, stop checking after first valid frame passes
-                        if (!out.audio_output_seek_complete && ts_config.output_seek_target_us > 0 && audio_pts != AV_NOPTS_VALUE)
-                        {
-                            int64_t frame_time_us = av_rescale_q(audio_pts, ast->time_base, {1, AV_TIME_BASE});
-                            if (frame_time_us < ts_config.output_seek_target_us)
-                            {
-                                // Audio frame is before output seek target - discard it
-                                LOG_DEBUG("Dropping audio frame before output seek target: %.3fs < %.3fs",
-                                          frame_time_us / 1000000.0, ts_config.output_seek_target_us / 1000000.0);
-                                av_frame_unref(audio_frame.get());
-                                continue;
-                            }
-                            // First valid frame passed - stop checking subsequent frames
-                            out.audio_output_seek_complete = true;
-                            LOG_DEBUG("Audio output seeking complete: first frame at %.3fs",
-                                      frame_time_us / 1000000.0);
-                        }
-
-                        // Set correct source time_base for timestamp rescaling
-                        audio_frame->time_base = ast->time_base;
-
-                        // Process frame using multi-stream encoder
-                        if (!process_audio_frame_multi(audio_frame.get(), audio_stream_idx, out))
-                        {
-                            LOG_WARN("Failed to process audio frame for stream %d", audio_stream_idx);
-                        }
-
+                        handle_decoded_audio_frame(audio_frame.get(), audio_stream_idx);
                         av_frame_unref(audio_frame.get());
                     }
                 }
@@ -1015,41 +934,31 @@ int run_pipeline(PipelineConfig cfg)
                         AVStream *ist = in.fmt->streams[audio_stream_idx];
                         AVStream *ost = out.fmt->streams[out_index];
 
-                        // Accurate seeking: Discard audio packets before seek target (only if accurate seek enabled)
                         if (in.seek_offset_us > 0 && !cfg.noAccurateSeek && !cfg.seek2any && pkt->pts != AV_NOPTS_VALUE)
                         {
                             int64_t pkt_time_us = av_rescale_q(pkt->pts, ist->time_base, {1, AV_TIME_BASE});
                             if (pkt_time_us < in.seek_offset_us)
                             {
-                                // Audio packet is before seek target - discard it
                                 av_packet_unref(pkt.get());
                                 continue;
                             }
                         }
 
-                        // Output seeking: Discard audio packets before output seek target
-                        // This ensures audio and video segments have the same content range for proper A/V sync
-                        // Like video's TimestampManager, stop checking after first valid packet passes
                         if (!out.audio_output_seek_complete && ts_config.output_seek_target_us > 0 && pkt->pts != AV_NOPTS_VALUE)
                         {
                             int64_t pkt_time_us = av_rescale_q(pkt->pts, ist->time_base, {1, AV_TIME_BASE});
                             if (pkt_time_us < ts_config.output_seek_target_us)
                             {
-                                // Audio packet is before output seek target - discard it
                                 LOG_DEBUG("Dropping audio packet before output seek target: %.3fs < %.3fs",
                                           pkt_time_us / 1000000.0, ts_config.output_seek_target_us / 1000000.0);
                                 av_packet_unref(pkt.get());
                                 continue;
                             }
-                            // First valid packet passed - stop checking subsequent packets
                             out.audio_output_seek_complete = true;
                             LOG_DEBUG("Audio output seeking complete: first packet at %.3fs",
                                       pkt_time_us / 1000000.0);
                         }
 
-                        // Only adjust timestamps in FFmpeg mode without copyts (advanced handling)
-                        // Default mode and FFmpeg+copyts use simple passthrough
-                        // Simple rescaling - muxer handles the rest
                         ts_manager.rescalePacketTimestamps(pkt.get(), ist->time_base, ost->time_base);
                         pkt->stream_index = out_index;
                         ff_check(av_interleaved_write_frame(out.fmt, pkt.get()), "write copied audio packet");
@@ -1062,7 +971,6 @@ int run_pipeline(PipelineConfig cfg)
                 // Copy other streams
                 int out_index = out.input_to_output_map[pkt->stream_index];
 
-                // Skip subtitle streams (they should already be filtered but double-check)
                 AVStream *input_stream = in.fmt->streams[pkt->stream_index];
                 if (input_stream->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE)
                 {
@@ -1075,7 +983,6 @@ int run_pipeline(PipelineConfig cfg)
                     AVStream *ist = in.fmt->streams[pkt->stream_index];
                     AVStream *ost = out.fmt->streams[out_index];
 
-                    // Simple rescaling - muxer handles the rest
                     ts_manager.rescalePacketTimestamps(pkt.get(), ist->time_base, ost->time_base);
                     pkt->stream_index = out_index;
                     ff_check(av_interleaved_write_frame(out.fmt, pkt.get()), "write copied packet");
@@ -1084,7 +991,54 @@ int run_pipeline(PipelineConfig cfg)
             }
         }
 
+        // Flush video decoder at EOF so buffered B-frames / NVDEC delay frames are NOT dropped!
+        LOG_DEBUG("EOF reached, flushing video decoder...");
+        {
+            int flush_ret = avcodec_send_packet(in.vdec, nullptr);
+            if (flush_ret >= 0 || flush_ret == AVERROR_EOF)
+            {
+                while (true)
+                {
+                    int ret = avcodec_receive_frame(in.vdec, frame.get());
+                    if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                        break;
+                    ff_check(ret, "flush receive video frame");
+                    if (!handle_decoded_video_frame())
+                        goto done_processing;
+                }
+            }
+        }
+
+        // Flush audio decoders at EOF
+        if (cfg.ffCompatible && out.audioConfig.enabled)
+        {
+            for (auto &pair : in.audio_decoders)
+            {
+                int audio_stream_idx = pair.first;
+                AVCodecContext *decoder = pair.second;
+                if (!decoder)
+                    continue;
+                int aflush = avcodec_send_packet(decoder, nullptr);
+                if (aflush >= 0 || aflush == AVERROR_EOF)
+                {
+                    while (true)
+                    {
+                        int ret = avcodec_receive_frame(decoder, audio_frame.get());
+                        if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF)
+                            break;
+                        ff_check(ret, "flush receive audio frame");
+                        handle_decoded_audio_frame(audio_frame.get(), audio_stream_idx);
+                        av_frame_unref(audio_frame.get());
+                    }
+                }
+            }
+        }
+
     done_processing:
+        // Ensure all queued GPU RTX/kernel work completes before flushing encoder
+        if (use_cuda_path)
+            rtx.syncStream();
+
         // Flush encoder (uses encode_and_write to ensure DTS monotonicity fix is applied)
         LOG_DEBUG("Finished processing all frames, flushing encoder...");
         encode_and_write(out.venc, out.vstream, out.fmt, out, nullptr, opkt, "flush encoder");
@@ -1227,9 +1181,9 @@ int run_pipeline(PipelineConfig cfg)
             LOG_DEBUG("Pipeline health: %s%s", healthy ? "OK" : "WARN",
                       warnings.empty() ? "" : (" - " + warnings).c_str());
         }
-        if (sws_to_p010)
-            sws_freeContext(sws_to_p010);
         // Ensure all CUDA operations complete before cleanup
+        if (processor)
+            processor->shutdown();
         if (use_cuda_path)
         {
             cudaDeviceSynchronize();

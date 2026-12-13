@@ -144,12 +144,12 @@ void print_help(const char *argv0)
     fprintf(stderr, "\nNVENC options:\n");
     fprintf(stderr, "  --nvenc-tune        Set NVENC tune, default hq (env: RTX_NVENC_TUNE)\n");
     fprintf(stderr, "  --nvenc-preset      Set NVENC preset, default p7 (env: RTX_NVENC_PRESET)\n");
-    fprintf(stderr, "  --nvenc-rc          Set NVENC rate control, default constqp (env: RTX_NVENC_RC)\n");
+    fprintf(stderr, "  --nvenc-rc          Set NVENC rate control, default cq (cq/vbr/cbr/constqp) (env: RTX_NVENC_RC)\n");
     fprintf(stderr, "  -g <frames>         Set GOP size in frames (FFmpeg compatible)\n");
     fprintf(stderr, "  --nvenc-gop         Set NVENC GOP (seconds), default 3 (env: RTX_NVENC_GOP)\n");
     fprintf(stderr, "  --nvenc-bframes     Set NVENC bframes, default 2 (env: RTX_NVENC_BFRAMES)\n");
-    fprintf(stderr, "  --nvenc-qp          Set NVENC QP, default 21 (env: RTX_NVENC_QP)\n");
-    fprintf(stderr, "  --nvenc-bitrate-multiplier Set NVENC bitrate multiplier, default 2 (env: RTX_NVENC_BITRATE_MULTIPLIER)\n");
+    fprintf(stderr, "  --nvenc-qp, -qp, --nvenc-cq, -cq  Set NVENC quality (CQ/QP), default 21 (env: RTX_NVENC_QP)\n");
+    fprintf(stderr, "  --nvenc-bitrate-multiplier Set NVENC bitrate multiplier (float), default 2.0 (env: RTX_NVENC_BITRATE_MULTIPLIER)\n");
     fprintf(stderr, "  --nvenc-bitrate <mbps>  Set target bitrate (CBR: fixed, VBR: average) (env: RTX_NVENC_BITRATE)\n");
     fprintf(stderr, "  --nvenc-maxrate <mbps>  Set VBR max bitrate, default 3x target (env: RTX_NVENC_MAXRATE)\n");
     fprintf(stderr, "\nAdvanced keyframe control:\n");
@@ -178,14 +178,53 @@ void print_help(const char *argv0)
 // Parse arguments in FFmpeg-compatible mode (-i input -f format output)
 static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
 {
-    // Enable verbose logging
-    cfg->debug = true;
-
     for (int i = 1; i < argc; ++i)
     {
         std::string arg = argv[i];
 
-        if (arg == "-fflags")
+        if (arg == "--verbose")
+        {
+            cfg->verbose = true;
+        }
+        else if (arg == "-v" || arg == "-loglevel")
+        {
+            if (i + 1 < argc)
+            {
+                std::string lvl = lowercase_copy(argv[i + 1]);
+                if (lvl == "verbose")
+                {
+                    cfg->verbose = true;
+                    ++i;
+                }
+                else if (lvl == "debug" || lvl == "trace")
+                {
+                    cfg->debug = true;
+                    ++i;
+                }
+                else if (lvl == "quiet" || lvl == "panic" || lvl == "fatal" ||
+                         lvl == "error" || lvl == "warning" || lvl == "info")
+                {
+                    ++i;
+                }
+                else if (arg == "-v")
+                {
+                    cfg->verbose = true;
+                }
+            }
+            else if (arg == "-v")
+            {
+                cfg->verbose = true;
+            }
+        }
+        else if (arg == "--debug" || arg == "-d")
+        {
+            cfg->debug = true;
+        }
+        else if (arg == "--cpu" || arg == "-cpu")
+        {
+            cfg->cpuOnly = true;
+        }
+        else if (arg == "-fflags")
         {
             if (i + 1 >= argc)
             {
@@ -638,15 +677,6 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
             }
             cfg->outputFrameRate = argv[++i];
         }
-        else if (arg == "-output_ts_offset")
-        {
-            if (i + 1 >= argc)
-            {
-                fprintf(stderr, "-output_ts_offset requires a time value\n");
-                exit(1);
-            }
-            cfg->outputTsOffset = argv[++i];
-        }
         else if (arg == "-noaccurate_seek")
         {
             cfg->noAccurateSeek = true;
@@ -737,7 +767,13 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
                 fprintf(stderr, "%s requires a scale factor argument (e.g. 1.0, 1.5, 2.0)\n", arg.c_str());
                 exit(1);
             }
-            cfg->rtxCfg.scaleFactor = std::stof(argv[++i]);
+            float s = std::stof(argv[++i]);
+            if (s <= 0.0f || s > 8.0f)
+            {
+                fprintf(stderr, "Invalid scale factor: %.2f (must be in (0.0, 8.0])\n", s);
+                exit(1);
+            }
+            cfg->rtxCfg.scaleFactor = s;
         }
         // RTX THDR flags
         else if (arg == "--no-thdr")
@@ -843,7 +879,7 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
             }
             cfg->bframes = std::stoi(argv[++i]);
         }
-        else if (arg == "--nvenc-qp" || arg == "-qp")
+        else if (arg == "--nvenc-qp" || arg == "-qp" || arg == "--nvenc-cq" || arg == "-cq")
         {
             if (i + 1 >= argc)
             {
@@ -859,7 +895,7 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
                 fprintf(stderr, "--nvenc-bitrate-multiplier requires an argument\n");
                 exit(1);
             }
-            cfg->targetBitrateMultiplier = std::stoi(argv[++i]);
+            cfg->targetBitrateMultiplier = std::stod(argv[++i]);
         }
         else if (arg == "--nvenc-bitrate" || arg == "-b:v" || arg == "-b:v:0" || arg == "-b")
         {
@@ -1136,7 +1172,13 @@ static void parse_simple_mode(int argc, char **argv, PipelineConfig *cfg)
         {
             if (i + 1 < argc)
             {
-                cfg->rtxCfg.scaleFactor = std::stof(argv[++i]);
+                float s = std::stof(argv[++i]);
+                if (s <= 0.0f || s > 8.0f)
+                {
+                    fprintf(stderr, "Invalid scale factor: %.2f (must be in (0.0, 8.0])\n", s);
+                    exit(1);
+                }
+                cfg->rtxCfg.scaleFactor = s;
             }
             else
             {
@@ -1338,6 +1380,32 @@ static void parse_simple_mode(int argc, char **argv, PipelineConfig *cfg)
                 exit(1);
             }
         }
+        else if (arg == "--nvenc-qp" || arg == "-qp" || arg == "--nvenc-cq" || arg == "-cq")
+        {
+            if (i + 1 < argc)
+            {
+                cfg->qp = std::stoi(argv[++i]);
+            }
+            else
+            {
+                fprintf(stderr, "Missing argument for %s\n", arg.c_str());
+                print_help(argv[0]);
+                exit(1);
+            }
+        }
+        else if (arg == "--nvenc-bitrate-multiplier")
+        {
+            if (i + 1 < argc)
+            {
+                cfg->targetBitrateMultiplier = std::stod(argv[++i]);
+            }
+            else
+            {
+                fprintf(stderr, "Missing argument for --nvenc-bitrate-multiplier\n");
+                print_help(argv[0]);
+                exit(1);
+            }
+        }
         else if (arg == "--nvenc-bitrate")
         {
             if (i + 1 < argc)
@@ -1401,11 +1469,11 @@ void parse_arguments(int argc, char **argv, PipelineConfig *cfg)
     const char *env_preset = get_env_var("RTX_NVENC_PRESET");
     cfg->preset = env_preset ? env_preset : "p7";
     const char *env_rc = get_env_var("RTX_NVENC_RC");
-    cfg->rc = env_rc ? env_rc : "constqp";
+    cfg->rc = env_rc ? env_rc : "cq";
     cfg->gop = get_env_int("RTX_NVENC_GOP", 3);
     cfg->bframes = get_env_int("RTX_NVENC_BFRAMES", 2);
     cfg->qp = get_env_int("RTX_NVENC_QP", 21);
-    cfg->targetBitrateMultiplier = get_env_int("RTX_NVENC_BITRATE_MULTIPLIER", 2);
+    cfg->targetBitrateMultiplier = (double)get_env_float("RTX_NVENC_BITRATE_MULTIPLIER", 2.0f);
     cfg->targetBitrate = get_env_int64("RTX_NVENC_BITRATE", -1);
     cfg->maxBitrate = get_env_int64("RTX_NVENC_MAXRATE", -1);
 

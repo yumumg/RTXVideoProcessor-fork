@@ -1,5 +1,6 @@
 #pragma once
 
+#include "color_utils.h"
 #include "config_parser.h"
 #include "ffmpeg_utils.h"
 #include <string>
@@ -13,9 +14,12 @@ void finalize_hls_options(PipelineConfig *cfg, OutputContext *out);
 
 // Video encoder configuration
 AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, OutputContext &out,
-                                     bool inputIsHDR, bool use_cuda_path, int dstW, int dstH,
+                                     bool inputIsHDR, bool output10Bit,
+                                     const OutputColorSpec &outColorSpec,
+                                     bool use_cuda_path, int dstW, int dstH,
                                      const AVRational &fr, bool hls_enabled, bool mux_is_isobmff);
 
 // Stream metadata configuration
 void configure_stream_metadata(InputContext &in, OutputContext &out, PipelineConfig &cfg,
-                               bool inputIsHDR, bool mux_is_isobmff, bool hls_enabled);
+                               bool inputIsHDR, const OutputColorSpec &outColorSpec,
+                               bool mux_is_isobmff, bool hls_enabled);

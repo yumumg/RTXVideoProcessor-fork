@@ -2,54 +2,88 @@
 #include <cstdint>
 #include <cuda_runtime_api.h>
 
-// Launch NV12 -> BGRA8 conversion on device.
-// d_y, d_uv are device pointers with pitches pitchY and pitchUV.
-// outBGRA is device pointer with pitch outPitch (bytes per row), size w x h.
-// If bt2020 is true, use BT.2020 YUV->RGB matrix; otherwise BT.709.
-void launch_nv12_to_bgra(const uint8_t *d_y, int pitchY,
-                         const uint8_t *d_uv, int pitchUV,
-                         uint8_t *outBGRA, int outPitch,
-                         int w, int h,
-                         bool bt2020,
-                         cudaStream_t stream);
+enum class ColorMatrix : int
+{
+    BT709 = 0,
+    BT601 = 1,
+    BT2020 = 2
+};
 
-// Launch ABGR10 (packed 10:10:10:2, 32bpp) -> P010 conversion on device.
-// inABGR: device pointer with pitch inPitch, size w x h.
-// outY/outUV: device pointers for P010 planes with pitches pitchY/pitchUV.
-// If bt2020 is true, use BT.2020 RGB->YUV matrix; otherwise BT.709. Range mapping: full RGB -> limited YUV.
-void launch_abgr10_to_p010(const uint8_t *inABGR, int inPitch,
-                           uint8_t *outY, int pitchY,
-                           uint8_t *outUV, int pitchUV,
-                           int w, int h,
-                           bool bt2020,
-                           cudaStream_t stream);
+enum class ChromaSiting : int
+{
+    LEFT = 0,    // MPEG-2 / H.264 / HEVC BT.709 & BT.601 default (x=0, y=0.5)
+    TOPLEFT = 1, // BT.2020 HDR10 Type 2 (x=0, y=0)
+    CENTER = 2   // MPEG-1 / JPEG (x=0.5, y=0.5)
+};
 
-// Launch BGRA8 (8-bit per channel) -> P010 conversion on device.
-// inBGRA: device pointer with pitch inPitch, size w x h.
-// outY/outUV: device pointers for P010 planes with pitches pitchY/pitchUV.
-// If bt2020 is true, use BT.2020 RGB->YUV matrix; otherwise BT.709. Range mapping: full RGB -> limited YUV.
-void launch_bgra8_to_p010(const uint8_t *inBGRA, int inPitch,
-                          uint8_t *outY, int pitchY,
-                          uint8_t *outUV, int pitchUV,
-                          int w, int h,
-                          bool bt2020,
-                          cudaStream_t stream);
+struct ColorConvParams
+{
+    ColorMatrix matrix = ColorMatrix::BT709;
+    bool fullRange = false;
+    ChromaSiting chromaSiting = ChromaSiting::LEFT;
+};
 
-// Launch BGRA8 (8-bit per channel) -> NV12 (8-bit 4:2:0) conversion on device.
-// inBGRA: device pointer with pitch inPitch, size w x h.
-// outY/outUV: device pointers for NV12 planes with pitches pitchY/pitchUV.
-// If bt2020 is true, use BT.2020 RGB->YUV matrix; otherwise BT.709. Range mapping: full RGB -> limited YUV.
-void launch_bgra8_to_nv12(const uint8_t *inBGRA, int inPitch,
-                          uint8_t *outY, int pitchY,
-                          uint8_t *outUV, int pitchUV,
-                          int w, int h,
-                          bool bt2020,
-                          cudaStream_t stream);
+// Zero-copy GPU input conversions: write directly into CUDA 2D surface (m_srcSurf)
+// Eliminates intermediate device staging buffers and cuMemcpy2D D2D copies.
+// All input kernels perform chroma-siting-aware bilinear chroma upsampling before YUV->RGB.
 
-// Launch P010 (10-bit YUV420) -> NV12 (8-bit YUV420) conversion on device.
-// Downsamples 10-bit to 8-bit by taking upper 8 bits.
-// d_yIn, d_uvIn: device pointers to P010 input planes with pitches pitchYIn and pitchUVIn.
-// d_yOut, d_uvOut: device pointers to NV12 output planes with pitches pitchYOut and pitchUVOut.
+// NV12 (8-bit 4:2:0) -> RGBA8 surface (CU_AD_FORMAT_UNSIGNED_INT8 x4)
+void launch_nv12_to_rgba8_surf(const uint8_t *d_y, int pitchY,
+                                const uint8_t *d_uv, int pitchUV,
+                                cudaSurfaceObject_t dstSurf,
+                                int w, int h,
+                                ColorConvParams params,
+                                cudaStream_t stream);
+
+// P010 (10-bit 4:2:0) -> RGBA8 surface (CU_AD_FORMAT_UNSIGNED_INT8 x4)
+// Single-pass 10-bit YUV -> float RGB -> 4x4 Bayer dithered 8-bit RGBA (for TrueHDR on 10-bit SDR)
+void launch_p010_to_rgba8_surf(const uint8_t *d_y, int pitchY,
+                                const uint8_t *d_uv, int pitchUV,
+                                cudaSurfaceObject_t dstSurf,
+                                int w, int h,
+                                ColorConvParams params,
+                                cudaStream_t stream);
+
+// P010 (10-bit 4:2:0) -> R10G10B10A2 surface (CU_AD_FORMAT_UNORM_INT_101010_2)
+void launch_p010_to_rgb10_surf(const uint8_t *d_y, int pitchY,
+                                const uint8_t *d_uv, int pitchUV,
+                                cudaSurfaceObject_t dstSurf,
+                                int w, int h,
+                                ColorConvParams params,
+                                cudaStream_t stream);
+
+// NV12 (8-bit 4:2:0) -> R10G10B10A2 surface (CU_AD_FORMAT_UNORM_INT_101010_2)
+// Supports 8-bit HDR (e.g. 8-bit HLG/PQ) without pixel-format corruption.
+void launch_nv12_to_rgb10_surf(const uint8_t *d_y, int pitchY,
+                                const uint8_t *d_uv, int pitchUV,
+                                cudaSurfaceObject_t dstSurf,
+                                int w, int h,
+                                ColorConvParams params,
+                                cudaStream_t stream);
+
+// Zero-copy GPU output conversions: read directly from CUDA 2D texture (m_dstTex) via hardware tex2D<float4>.
+// Works transparently for both CU_AD_FORMAT_UNSIGNED_INT8 x4 and CU_AD_FORMAT_UNORM_INT_101010_2.
+// Performs chroma-siting-aware downsampling (LEFT 3x2, TOPLEFT 3x3, CENTER 2x2).
+
+// Texture (RGBA8 or R10G10B10A2 normalized float4) -> P010 (10-bit 4:2:0)
+void launch_tex_to_p010(cudaTextureObject_t srcTex,
+                        uint8_t *outY, int pitchY,
+                        uint8_t *outUV, int pitchUV,
+                        int w, int h,
+                        ColorConvParams params,
+                        cudaStream_t stream);
+
+// Texture (RGBA8 or R10G10B10A2 normalized float4) -> NV12 (8-bit 4:2:0, 4x4 Bayer dithered)
+void launch_tex_to_nv12(cudaTextureObject_t srcTex,
+                        uint8_t *outY, int pitchY,
+                        uint8_t *outUV, int pitchUV,
+                        int w, int h,
+                        ColorConvParams params,
+                        cudaStream_t stream);
+
+// Direct YUV bit-depth conversions for lossless/fast bypass mode (no RGB roundtrip)
+
+// P010 (10-bit 4:2:0) -> NV12 (8-bit 4:2:0) with 4x4 Bayer dithering (no truncation bias)
 void launch_p010_to_nv12(const uint8_t *d_yIn, int pitchYIn,
                          const uint8_t *d_uvIn, int pitchUVIn,
                          uint8_t *d_yOut, int pitchYOut,
@@ -57,13 +91,11 @@ void launch_p010_to_nv12(const uint8_t *d_yIn, int pitchYIn,
                          int w, int h,
                          cudaStream_t stream);
 
-// Launch P010 (10-bit YUV420) -> X2BGR10LE (10-bit RGB) conversion on device.
-// d_y, d_uv are device pointers to P010 planes with pitches pitchY and pitchUV.
-// outX2BGR10 is device pointer with pitch outPitch (bytes per row), size w x h.
-// If bt2020 is true, use BT.2020 YUV->RGB matrix; otherwise BT.709.
-void launch_p010_to_x2bgr10(const uint8_t *d_y, int pitchY,
-                            const uint8_t *d_uv, int pitchUV,
-                            uint8_t *outX2BGR10, int outPitch,
-                            int w, int h,
-                            bool bt2020,
-                            cudaStream_t stream);
+// NV12 (8-bit 4:2:0) -> P010 (10-bit 4:2:0) exact bit expansion
+void launch_nv12_to_p010(const uint8_t *d_yIn, int pitchYIn,
+                         const uint8_t *d_uvIn, int pitchUVIn,
+                         uint8_t *d_yOut, int pitchYOut,
+                         uint8_t *d_uvOut, int pitchUVOut,
+                         int w, int h,
+                         bool fullRange,
+                         cudaStream_t stream);

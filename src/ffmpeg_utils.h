@@ -37,7 +37,10 @@ inline std::string ff_ts(double seconds)
 // Updates packet DTS if needed and ensures PTS >= DTS. Updates last_dts tracking variable.
 inline void ensure_dts_monotonicity(AVPacket *pkt, int64_t &last_dts)
 {
-    if (last_dts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE)
+    if (pkt->dts == AV_NOPTS_VALUE)
+        return;
+
+    if (last_dts != AV_NOPTS_VALUE)
     {
         int64_t min_dts = last_dts + 1;
         if (pkt->dts < min_dts)
@@ -61,9 +64,13 @@ void add_mastering_and_cll(AVStream *st, int max_luminance_nits);
 // Used for HDR→HDR passthrough to maintain original mastering display characteristics
 bool copy_stream_hdr_metadata(const AVStream *input_stream, AVStream *output_stream);
 
+// Copy display rotation/transformation matrix side data (preserves portrait/rotated video orientation)
+bool copy_stream_display_matrix(const AVStream *input_stream, AVStream *output_stream);
+
 // Copy per-frame HDR side data (supports HDR10+, Dolby Vision, etc.)
-// Call after frame processing to preserve dynamic metadata
-void copy_frame_hdr_side_data(const AVFrame *src_frame, AVFrame *dst_frame);
+// Clears stale side data on dst_frame first (prevents leak on reused frames).
+// If output_stream is provided, falls back to stream-level static MDM/CLL so NVENC can emit HEVC SEI.
+void copy_frame_hdr_side_data(const AVFrame *src_frame, AVFrame *dst_frame, const AVStream *output_stream = nullptr);
 
 // Open input and locate video stream, prepare decoder. Tries to enable CUDA device.
 bool open_input(const char *inPath, InputContext &in, const InputOpenOptions *options = nullptr);

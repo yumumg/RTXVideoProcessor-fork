@@ -26,7 +26,6 @@ extern "C"
 // Use AudioParameters from audio_config.h to avoid struct duplication issues
 
 static AVPixelFormat get_cuda_hw_format(AVCodecContext *, const AVPixelFormat *pix_fmts);
-static AVPixelFormat get_cuda_sw_format(AVCodecContext *ctx, const AVPixelFormat *pix_fmts);
 
 bool open_input(const char *inPath, InputContext &in, const InputOpenOptions *options)
 {
@@ -145,32 +144,14 @@ bool open_input(const char *inPath, InputContext &in, const InputOpenOptions *op
     }
 
     // Try to enable CUDA hardware decoding
+    // Let FFmpeg's NVDEC auto-negotiate properly aligned hw_frames_ctx (P010LE for 10-bit, NV12 for 8-bit)
+    // rather than pre-allocating an unaligned display-size frames context (which can fail on 1080p/high-DPB).
     err = av_hwdevice_ctx_create(&in.hw_device_ctx, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0);
     if (err >= 0 && in.hw_device_ctx)
     {
-        // Configure decoder hardware frames context for P010 output if requested
-        if (options && options->preferP010ForHDR)
-        {
-            AVBufferRef *dec_hw_frames = av_hwframe_ctx_alloc(in.hw_device_ctx);
-            if (dec_hw_frames)
-            {
-                AVHWFramesContext *dec_fctx = (AVHWFramesContext *)dec_hw_frames->data;
-                dec_fctx->format = AV_PIX_FMT_CUDA;
-                dec_fctx->sw_format = AV_PIX_FMT_P010LE; // Request P010 for HDR content
-                dec_fctx->width = in.vst->codecpar->width;
-                dec_fctx->height = in.vst->codecpar->height;
-                dec_fctx->initial_pool_size = 20;
-
-                if (av_hwframe_ctx_init(dec_hw_frames) >= 0)
-                {
-                    in.vdec->hw_frames_ctx = av_buffer_ref(dec_hw_frames);
-                }
-                av_buffer_unref(&dec_hw_frames);
-            }
-        }
-
         in.vdec->hw_device_ctx = av_buffer_ref(in.hw_device_ctx);
         in.vdec->get_format = get_cuda_hw_format;
+        in.vdec->extra_hw_frames = 4; // Headroom for async GPU pipeline overlap
     }
     else
     {
@@ -737,17 +718,6 @@ void apply_metadata_chapter_settings(OutputContext &out, const PipelineConfig &c
     }
 }
 
-static AVPixelFormat get_cuda_sw_format(AVCodecContext *ctx, const AVPixelFormat *pix_fmts)
-{
-    while (*pix_fmts != AV_PIX_FMT_NONE)
-    {
-        if (*pix_fmts == AV_PIX_FMT_CUDA)
-            return *pix_fmts;
-        pix_fmts++;
-    }
-    return AV_PIX_FMT_NONE;
-}
-
 static AVPixelFormat get_cuda_hw_format(AVCodecContext *, const AVPixelFormat *pix_fmts)
 {
     const AVPixelFormat *p = pix_fmts;
@@ -792,9 +762,9 @@ void add_mastering_and_cll(AVStream *st, int max_luminance_nits)
         mdm->display_primaries[2][1] = av_d2q(0.046, 100000); // B y
         mdm->white_point[0] = av_d2q(0.3127, 100000);
         mdm->white_point[1] = av_d2q(0.3290, 100000);
-        // Luminance
-        mdm->min_luminance = av_make_q(50, 10000);                            // 0.005 cd/m²
-        mdm->max_luminance = av_make_q(max_luminance * max_luminance, 10000); // 1000 cd/m² = 1000 * 1000 = 1000000
+        // Luminance (AVRational in cd/m^2, i.e., nits)
+        mdm->min_luminance = av_make_q(50, 10000);     // 0.005 cd/m²
+        mdm->max_luminance = av_make_q(max_luminance, 1); // exact cd/m² (e.g., 1000/1 = 1000 cd/m²)
         mdm->has_luminance = 1;
         mdm->has_primaries = 1;
     }
@@ -890,11 +860,44 @@ bool copy_stream_hdr_metadata(const AVStream *input_stream, AVStream *output_str
     return metadata_copied;
 }
 
-// Copy per-frame HDR side data (HDR10+, Dolby Vision, etc.)
-void copy_frame_hdr_side_data(const AVFrame *src_frame, AVFrame *dst_frame)
+// Copy display transformation matrix side data (preserves phone/rotated video orientation)
+bool copy_stream_display_matrix(const AVStream *input_stream, AVStream *output_stream)
+{
+    if (!input_stream || !input_stream->codecpar || !output_stream || !output_stream->codecpar)
+        return false;
+
+    for (int i = 0; i < input_stream->codecpar->nb_coded_side_data; i++)
+    {
+        const AVPacketSideData *src_sd = &input_stream->codecpar->coded_side_data[i];
+        if (src_sd->type == AV_PKT_DATA_DISPLAYMATRIX && src_sd->data && src_sd->size > 0)
+        {
+            AVPacketSideData *dst_sd = av_packet_side_data_new(&output_stream->codecpar->coded_side_data,
+                                                               &output_stream->codecpar->nb_coded_side_data,
+                                                               AV_PKT_DATA_DISPLAYMATRIX,
+                                                               src_sd->size, 0);
+            if (dst_sd && dst_sd->data)
+            {
+                memcpy(dst_sd->data, src_sd->data, src_sd->size);
+                LOG_INFO("Preserved stream display matrix (rotation/orientation metadata)");
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Copy per-frame HDR side data (HDR10+, Dolby Vision, static MDM/CLL for HEVC SEI)
+void copy_frame_hdr_side_data(const AVFrame *src_frame, AVFrame *dst_frame, const AVStream *output_stream)
 {
     if (!src_frame || !dst_frame)
         return;
+
+    // Strip stale HDR side data before attaching new data (prevents unbounded growth on reused frames)
+    av_frame_remove_side_data(dst_frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    av_frame_remove_side_data(dst_frame, AV_FRAME_DATA_DOVI_RPU_BUFFER);
+    av_frame_remove_side_data(dst_frame, AV_FRAME_DATA_DOVI_METADATA);
+    av_frame_remove_side_data(dst_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+    av_frame_remove_side_data(dst_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
 
     // HDR10+ dynamic metadata
     const AVFrameSideData *hdr10plus_sd = av_frame_get_side_data(src_frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
@@ -923,24 +926,64 @@ void copy_frame_hdr_side_data(const AVFrame *src_frame, AVFrame *dst_frame)
             memcpy(new_sd->data, dovi_meta_sd->data, dovi_meta_sd->size);
     }
 
-    // Copy per-frame mastering display metadata (if different from stream-level)
+    // Copy per-frame mastering display metadata (if present on decoded frame)
+    bool has_mdm = false;
     const AVFrameSideData *mdm_sd = av_frame_get_side_data(src_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
     if (mdm_sd && mdm_sd->size == sizeof(AVMasteringDisplayMetadata))
     {
         AVFrameSideData *new_sd = av_frame_new_side_data(dst_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
-                                                          sizeof(AVMasteringDisplayMetadata));
+                                                         sizeof(AVMasteringDisplayMetadata));
         if (new_sd)
+        {
             memcpy(new_sd->data, mdm_sd->data, sizeof(AVMasteringDisplayMetadata));
+            has_mdm = true;
+        }
     }
 
-    // Copy per-frame content light level (if different from stream-level)
+    // Copy per-frame content light level (if present on decoded frame)
+    bool has_cll = false;
     const AVFrameSideData *cll_sd = av_frame_get_side_data(src_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
     if (cll_sd && cll_sd->size == sizeof(AVContentLightMetadata))
     {
         AVFrameSideData *new_sd = av_frame_new_side_data(dst_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
-                                                          sizeof(AVContentLightMetadata));
+                                                         sizeof(AVContentLightMetadata));
         if (new_sd)
+        {
             memcpy(new_sd->data, cll_sd->data, sizeof(AVContentLightMetadata));
+            has_cll = true;
+        }
+    }
+
+    // Populate from output stream static HDR metadata if frame lacks MDM/CLL
+    // so NVENC (SDK 13+ / modern FFmpeg) writes HEVC Mastering Display & CLL SEI into the bitstream.
+    if (output_stream && output_stream->codecpar && (!has_mdm || !has_cll))
+    {
+        for (int i = 0; i < output_stream->codecpar->nb_coded_side_data; i++)
+        {
+            const AVPacketSideData *sd = &output_stream->codecpar->coded_side_data[i];
+            if (!has_mdm && sd->type == AV_PKT_DATA_MASTERING_DISPLAY_METADATA &&
+                sd->size == sizeof(AVMasteringDisplayMetadata))
+            {
+                AVFrameSideData *new_sd = av_frame_new_side_data(dst_frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA,
+                                                                 sizeof(AVMasteringDisplayMetadata));
+                if (new_sd)
+                {
+                    memcpy(new_sd->data, sd->data, sizeof(AVMasteringDisplayMetadata));
+                    has_mdm = true;
+                }
+            }
+            else if (!has_cll && sd->type == AV_PKT_DATA_CONTENT_LIGHT_LEVEL &&
+                     sd->size == sizeof(AVContentLightMetadata))
+            {
+                AVFrameSideData *new_sd = av_frame_new_side_data(dst_frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
+                                                                 sizeof(AVContentLightMetadata));
+                if (new_sd)
+                {
+                    memcpy(new_sd->data, sd->data, sizeof(AVContentLightMetadata));
+                    has_cll = true;
+                }
+            }
+        }
     }
 }
 

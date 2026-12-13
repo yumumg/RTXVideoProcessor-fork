@@ -2,6 +2,9 @@
 #include "logger.h"
 #include "utils.h"
 
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <system_error>
@@ -159,7 +162,7 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
     bool has_upscale = cfg.rtxCfg.enableVSR && (cfg.rtxCfg.scaleFactor > 1.05f);
     bool has_thdr = cfg.rtxCfg.enableTHDR;
 
-    // Base multiplier from config
+    // Base multiplier from config (supports fractional values like 1.5, 2.5)
     double multiplier = cfg.targetBitrateMultiplier;
 
     // Apply codec and feature-aware scaling
@@ -174,6 +177,13 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
         feature_scale = is_h265 ? 0.8 : 1.0;
     }
 
+    // Scale continuously with custom --scale factor (normalized around 2.0x baseline)
+    if (has_upscale) {
+        double scale_adj = std::pow((double)cfg.rtxCfg.scaleFactor / 2.0, 1.5);
+        scale_adj = std::max(0.5, std::min(2.5, scale_adj));
+        feature_scale *= scale_adj;
+    }
+
     multiplier *= feature_scale;
 
     // HDR input adjustment
@@ -181,8 +191,10 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
         multiplier *= 0.8;
     }
 
-    // Calculate target bitrate
-    int64_t input_bitrate = in.fmt->bit_rate;
+    // Prefer video stream bitrate over container bitrate (avoids inflating bitrate due to TrueHD/DTS-HD audio)
+    int64_t input_bitrate = (in.vst && in.vst->codecpar && in.vst->codecpar->bit_rate > 0)
+                                ? in.vst->codecpar->bit_rate
+                                : in.fmt->bit_rate;
     int64_t target_bitrate;
 
     if (input_bitrate > 0) {
@@ -192,10 +204,10 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
     }
 
     // Detailed logging
-    LOG_VERBOSE("Bitrate calc: codec=%s, upscale=%d, thdr=%d, inputHDR=%d",
-                is_h265 ? "H265" : "H264/other", has_upscale, has_thdr, inputIsHDR);
+    LOG_VERBOSE("Bitrate calc: codec=%s, upscale=%d (%.2fx), thdr=%d, inputHDR=%d",
+                is_h265 ? "H265" : "H264/other", has_upscale, cfg.rtxCfg.scaleFactor, has_thdr, inputIsHDR);
     LOG_VERBOSE("  base_mult=%.2f, feature_scale=%.2f, final_mult=%.2f",
-                (double)cfg.targetBitrateMultiplier, feature_scale, multiplier);
+                cfg.targetBitrateMultiplier, feature_scale, multiplier);
     LOG_VERBOSE("  input=%.2f Mbps, target=%.2f Mbps",
                 input_bitrate / 1000000.0, target_bitrate / 1000000.0);
 
@@ -204,13 +216,26 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
 
 // Configure video encoder
 AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, OutputContext &out,
-                                     bool inputIsHDR, bool use_cuda_path, int dstW, int dstH,
+                                     bool inputIsHDR, bool output10Bit,
+                                     const OutputColorSpec &outColorSpec,
+                                     bool use_cuda_path, int dstW, int dstH,
                                      const AVRational &fr, bool hls_enabled, bool mux_is_isobmff)
 {
     LOG_DEBUG("Configuring HEVC encoder...");
     out.venc->codec_id = AV_CODEC_ID_HEVC;
     out.venc->width = dstW;
     out.venc->height = dstH;
+
+    // Preserve Sample Aspect Ratio (SAR) for anamorphic videos (DVD, 1440x1080 Blu-ray, etc.)
+    AVRational sar = (in.vst && in.vst->sample_aspect_ratio.num > 0 && in.vst->sample_aspect_ratio.den > 0)
+                         ? in.vst->sample_aspect_ratio
+                         : in.vdec->sample_aspect_ratio;
+    if (sar.num > 0 && sar.den > 0)
+    {
+        out.venc->sample_aspect_ratio = sar;
+        out.vstream->sample_aspect_ratio = sar;
+        LOG_DEBUG("Preserved video SAR: %d:%d", sar.num, sar.den);
+    }
 
     // Encoder timebase configuration:
     // Priority: If CFR is enabled, use 1/fr so encoder emits timestamps in CFR ticks.
@@ -254,14 +279,13 @@ AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, Outp
     }
     out.venc->framerate = fr;
 
-    bool outputHDR = cfg.rtxCfg.enableTHDR || inputIsHDR;
     if (use_cuda_path)
     {
         out.venc->pix_fmt = AV_PIX_FMT_CUDA;
     }
     else
     {
-        out.venc->pix_fmt = outputHDR ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+        out.venc->pix_fmt = output10Bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
     }
 
     // For HLS, align GOP with segment duration
@@ -305,35 +329,19 @@ AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, Outp
 
     out.venc->gop_size = gop_size_frames;
     out.venc->max_b_frames = cfg.bframes;
-    out.venc->color_range = AVCOL_RANGE_MPEG;
-
-    // For NVENC: gop_size set above is sufficient
-    // Setting both AVCodecContext->gop_size and the "g" private option can cause conflicts
-    // The NVENC encoder will use the gop_size field directly
-    // Note: forced-idr and strict_gop below ensure HLS segment alignment
-
-    // HDR color settings
-    if (outputHDR)
+    if (cfg.keyintMin >= 0)
     {
-        if (inputIsHDR)
-        {
-            out.venc->color_trc = in.vst->codecpar->color_trc;
-            out.venc->color_primaries = in.vst->codecpar->color_primaries;
-            out.venc->colorspace = in.vst->codecpar->color_space;
-        }
-        else
-        {
-            out.venc->color_trc = AVCOL_TRC_SMPTE2084;
-            out.venc->color_primaries = AVCOL_PRI_BT2020;
-            out.venc->colorspace = AVCOL_SPC_BT2020_NCL;
-        }
+        // keyint_min is an AVCodecContext field, not an NVENC priv_data option
+        out.venc->keyint_min = cfg.keyintMin;
+        LOG_VERBOSE("Set keyint_min=%d frames", cfg.keyintMin);
     }
-    else
-    {
-        out.venc->color_trc = AVCOL_TRC_BT709;
-        out.venc->color_primaries = AVCOL_PRI_BT709;
-        out.venc->colorspace = AVCOL_SPC_BT709;
-    }
+
+    // Apply unified output colorimetry (guaranteed to match CUDA/SWS conversion kernels)
+    out.venc->color_range = outColorSpec.range;
+    out.venc->color_trc = outColorSpec.trc;
+    out.venc->color_primaries = outColorSpec.primaries;
+    out.venc->colorspace = outColorSpec.colorspace;
+    out.venc->chroma_sample_location = outColorSpec.chromaLocation;
 
     if ((out.fmt->oformat->flags & AVFMT_GLOBALHEADER) || !mux_is_isobmff || hls_enabled)
     {
@@ -342,121 +350,159 @@ AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, Outp
 
     int64_t target_bitrate = calculate_smart_bitrate(in, cfg, inputIsHDR);
 
-    // If explicit target bitrate was provided but rate control is still default constqp, switch to VBR
-    if (cfg.targetBitrate > 0 && cfg.rc == "constqp")
+    // If explicit target bitrate was provided while rate control is quality-based (cq/constqp), switch to VBR
+    if (cfg.targetBitrate > 0 && (cfg.rc == "constqp" || cfg.rc == "cq" || cfg.rc == "vbr_cq"))
     {
         cfg.rc = "vbr";
-        LOG_INFO("Explicit target bitrate (%.2f Mbps) specified, switching rate control to VBR", cfg.targetBitrate / 1000000.0);
+        LOG_INFO("Explicit target bitrate (%.2f Mbps) specified, switching rate control to VBR",
+                 cfg.targetBitrate / 1000000.0);
     }
 
     if (cfg.gopFrames >= 0)
     {
-        LOG_VERBOSE("Encoder settings - tune: %s, preset: %s, rc: %s, qp: %d, gop: %d frames (via -g), bframes: %d",
-                    cfg.tune.c_str(), cfg.preset.c_str(), cfg.rc.c_str(), cfg.qp, gop_size_frames, cfg.bframes);
+        LOG_VERBOSE("Encoder settings - tune: %s, preset: %s, rc: %s, qp/cq: %d, gop: %d frames (via -g), bframes: %d, 10bit: %d",
+                    cfg.tune.c_str(), cfg.preset.c_str(), cfg.rc.c_str(), cfg.qp, gop_size_frames, cfg.bframes, output10Bit ? 1 : 0);
     }
     else
     {
-        LOG_VERBOSE("Encoder settings - tune: %s, preset: %s, rc: %s, qp: %d, gop: %d sec (%d frames), bframes: %d",
-                    cfg.tune.c_str(), cfg.preset.c_str(), cfg.rc.c_str(), cfg.qp, cfg.gop, gop_size_frames, cfg.bframes);
+        LOG_VERBOSE("Encoder settings - tune: %s, preset: %s, rc: %s, qp/cq: %d, gop: %d sec (%d frames), bframes: %d, 10bit: %d",
+                    cfg.tune.c_str(), cfg.preset.c_str(), cfg.rc.c_str(), cfg.qp, cfg.gop, gop_size_frames, cfg.bframes, output10Bit ? 1 : 0);
     }
 
-    av_opt_set(out.venc->priv_data, "tune", cfg.tune.c_str(), 0);
-    av_opt_set(out.venc->priv_data, "preset", cfg.preset.c_str(), 0);
-    av_opt_set(out.venc->priv_data, "rc", cfg.rc.c_str(), 0);
-    av_opt_set_int(out.venc->priv_data, "qp", cfg.qp, 0);
+    const bool is_nvenc = (out.venc->codec && out.venc->codec->name &&
+                           std::strstr(out.venc->codec->name, "nvenc") != nullptr);
+    const bool is_above_4k = ((int64_t)dstW * dstH) > (4096LL * 2160LL);
+    int effective_async_depth = is_above_4k ? 2 : 4;
+    int effective_lookahead = 0;
 
-    // Apply bitrate to encoder (required for CBR/VBR)
-    out.venc->bit_rate = target_bitrate;
+    if (is_nvenc)
+    {
+        av_opt_set(out.venc->priv_data, "tune", cfg.tune.c_str(), 0);
+        av_opt_set(out.venc->priv_data, "preset", cfg.preset.c_str(), 0);
 
-    // CBR/VBR specific settings
-    if (cfg.rc == "cbr") {
-        // CBR: fixed bitrate, maxrate = bitrate
-        av_opt_set_int(out.venc->priv_data, "maxrate", target_bitrate, 0);
-        int64_t bufsize = target_bitrate * 2;
-        av_opt_set_int(out.venc->priv_data, "bufsize", bufsize, 0);
-        LOG_VERBOSE("CBR: bitrate=%.2f Mbps, bufsize=%.2f Mbps",
-                    target_bitrate / 1000000.0, bufsize / 1000000.0);
-    } else if (cfg.rc == "vbr" || cfg.rc == "vbr_hq") {
-        // VBR: target bitrate (avg) + maxrate (peak)
-        int64_t maxrate;
-        if (cfg.maxBitrate > 0) {
-            maxrate = cfg.maxBitrate;
-        } else {
-            maxrate = (int64_t)(target_bitrate * 3.0);  // Default: 3x for quality
+        const bool is_cq_mode = (cfg.rc == "cq" || cfg.rc == "vbr_cq");
+        const bool is_cbr_mode = (cfg.rc == "cbr");
+        const bool is_vbr_mode = (cfg.rc == "vbr" || cfg.rc == "vbr_hq");
+        const bool is_constqp_mode = (cfg.rc == "constqp");
+
+        if (is_cq_mode)
+        {
+            // Constant Quality VBR (-rc vbr -cq <val> -b:v 0): enables spatial-aq, temporal-aq, lookahead & multipass
+            av_opt_set(out.venc->priv_data, "rc", "vbr", 0);
+            av_opt_set_int(out.venc->priv_data, "cq", cfg.qp, 0);
+            out.venc->bit_rate = 0;
+            if (cfg.maxBitrate > 0)
+            {
+                out.venc->rc_max_rate = cfg.maxBitrate;
+                out.venc->rc_buffer_size = (int)std::min<int64_t>(cfg.maxBitrate * 2, (int64_t)INT_MAX);
+                LOG_VERBOSE("VBR CQ: cq=%d, maxrate=%.2f Mbps", cfg.qp, cfg.maxBitrate / 1000000.0);
+            }
+            else
+            {
+                LOG_VERBOSE("VBR CQ: cq=%d (unconstrained quality target)", cfg.qp);
+            }
+        }
+        else if (is_cbr_mode)
+        {
+            av_opt_set(out.venc->priv_data, "rc", "cbr", 0);
+            out.venc->bit_rate = target_bitrate;
+            // rc_max_rate & rc_buffer_size are AVCodecContext fields (NOT NVENC priv_data options!)
+            out.venc->rc_max_rate = target_bitrate;
+            int64_t bufsize = target_bitrate * 2;
+            out.venc->rc_buffer_size = (int)std::min<int64_t>(bufsize, (int64_t)INT_MAX);
+            LOG_VERBOSE("CBR: bitrate=%.2f Mbps, bufsize=%.2f Mbps",
+                        target_bitrate / 1000000.0, bufsize / 1000000.0);
+        }
+        else if (is_vbr_mode)
+        {
+            av_opt_set(out.venc->priv_data, "rc", cfg.rc.c_str(), 0);
+            out.venc->bit_rate = target_bitrate;
+
+            int64_t maxrate = (cfg.maxBitrate > 0) ? cfg.maxBitrate : (int64_t)(target_bitrate * 3.0);
+            if (maxrate < target_bitrate)
+            {
+                LOG_WARN("VBR maxrate (%.2f Mbps) < target (%.2f Mbps), adjusting to target",
+                         maxrate / 1000000.0, target_bitrate / 1000000.0);
+                maxrate = target_bitrate;
+            }
+            int64_t bufsize = maxrate * 2;
+            out.venc->rc_max_rate = maxrate;
+            out.venc->rc_buffer_size = (int)std::min<int64_t>(bufsize, (int64_t)INT_MAX);
+
+            double variance_pct = ((double)(maxrate - target_bitrate) / target_bitrate) * 100.0;
+            LOG_VERBOSE("VBR: target=%.2f Mbps, maxrate=%.2f Mbps (+%.1f%%), bufsize=%.2f Mbps",
+                        target_bitrate / 1000000.0, maxrate / 1000000.0, variance_pct, bufsize / 1000000.0);
+        }
+        else
+        {
+            // Explicit constqp (or user-specified rc mode)
+            av_opt_set(out.venc->priv_data, "rc", cfg.rc.c_str(), 0);
+            av_opt_set_int(out.venc->priv_data, "qp", cfg.qp, 0);
+            out.venc->bit_rate = 0;
         }
 
-        // Validate maxrate >= target
-        if (maxrate < target_bitrate) {
-            LOG_WARN("VBR maxrate (%.2f Mbps) < target (%.2f Mbps), adjusting to target",
-                     maxrate / 1000000.0, target_bitrate / 1000000.0);
-            maxrate = target_bitrate;
+        // Enable psychovisual AQ, lookahead, and 2-pass rate control for non-constqp modes
+        // (NVENC ignores/disables temporal-aq and lookahead in constqp mode)
+        if (!is_constqp_mode)
+        {
+            av_opt_set(out.venc->priv_data, "spatial-aq", "1", 0);
+            av_opt_set_int(out.venc->priv_data, "aq-strength", 8, 0);
+            av_opt_set(out.venc->priv_data, "temporal-aq", "1", 0);
+            av_opt_set(out.venc->priv_data, "multipass", "qres", 0);
+
+            int desired_lookahead = is_above_4k ? 8 : 20;
+            if (gop_size_frames > 1)
+                desired_lookahead = std::min(desired_lookahead, gop_size_frames - 1);
+            effective_lookahead = std::max(0, desired_lookahead);
+            if (effective_lookahead > 0)
+            {
+                av_opt_set_int(out.venc->priv_data, "rc-lookahead", effective_lookahead, 0);
+            }
         }
 
-        int64_t bufsize = maxrate * 2;
-        av_opt_set_int(out.venc->priv_data, "maxrate", maxrate, 0);
-        av_opt_set_int(out.venc->priv_data, "bufsize", bufsize, 0);
+        av_opt_set_int(out.venc->priv_data, "async_depth", effective_async_depth, 0);
 
-        double variance_pct = ((double)(maxrate - target_bitrate) / target_bitrate) * 100.0;
-        LOG_VERBOSE("VBR: target=%.2f Mbps, maxrate=%.2f Mbps (+%.1f%%), bufsize=%.2f Mbps",
-                    target_bitrate / 1000000.0, maxrate / 1000000.0, variance_pct, bufsize / 1000000.0);
-
-        if (variance_pct > 100.0) {
-            LOG_WARN("VBR variance high (+%.1f%%), bitrate may spike. Use --nvenc-maxrate to limit.", variance_pct);
+        // Enable B-frame as reference when >= 2 B-frames are configured (improves HEVC compression efficiency)
+        if (cfg.bframes >= 2)
+        {
+            av_opt_set(out.venc->priv_data, "b_ref_mode", "middle", 0);
         }
-    }
-    // CQP mode ignores bitrate, uses QP instead
 
-    av_opt_set(out.venc->priv_data, "temporal-aq", "1", 0);
-    // Reduced from 4 to 2 for better VRAM efficiency (supports 4K→8K upscaling within 12GB VRAM)
-    av_opt_set_int(out.venc->priv_data, "async_depth", 2, 0);
-    // Reduced from 8 to 4 to halve lookahead memory usage while maintaining quality benefits
-    av_opt_set_int(out.venc->priv_data, "rc-lookahead", 4, 0);
+        // Apply no-scenecut if explicitly requested OR for HLS mode
+        if (cfg.noScenecut || hls_enabled)
+        {
+            av_opt_set(out.venc->priv_data, "no-scenecut", "1", 0);
+            LOG_VERBOSE("Set no-scenecut=1 (disables adaptive I-frame insertion)");
+        }
 
-    // Apply advanced keyframe control options
-    if (cfg.scThreshold >= 0)
-    {
-        // Note: sc_threshold is primarily for x264/x265, NVENC may ignore it
-        av_opt_set_int(out.venc->priv_data, "sc_threshold", cfg.scThreshold, 0);
-        LOG_VERBOSE("Set sc_threshold=%d (x264/x265 only, NVENC may ignore)", cfg.scThreshold);
-    }
+        // Apply forced-idr if explicitly requested OR for HLS mode
+        if (cfg.forcedIdr || hls_enabled)
+        {
+            av_opt_set(out.venc->priv_data, "forced-idr", "1", 0);
+            LOG_VERBOSE("Set forced-idr=1 (forces IDR frames at GOP boundaries)");
+        }
 
-    if (cfg.keyintMin >= 0)
-    {
-        av_opt_set_int(out.venc->priv_data, "keyint_min", cfg.keyintMin, 0);
-        LOG_VERBOSE("Set keyint_min=%d frames", cfg.keyintMin);
-    }
+        // HLS-specific: always enable strict_gop for segment alignment
+        if (hls_enabled)
+        {
+            av_opt_set(out.venc->priv_data, "strict_gop", "1", 0);
+            LOG_INFO("HLS: GOP size=%d frames (%.2f sec), forced-idr=1, strict_gop=1, no-scenecut=1",
+                     gop_size_frames, (double)gop_size_frames * fr.den / fr.num);
+            LOG_INFO("Expected: I-frame every %d frames, P/B-frames in between (max_b_frames=%d)",
+                     gop_size_frames, cfg.bframes);
+        }
 
-    // Apply no-scenecut if explicitly requested OR for HLS mode
-    if (cfg.noScenecut || hls_enabled)
-    {
-        av_opt_set(out.venc->priv_data, "no-scenecut", "1", 0);
-        LOG_VERBOSE("Set no-scenecut=1 (disables adaptive I-frame insertion)");
-    }
-
-    // Apply forced-idr if explicitly requested OR for HLS mode
-    if (cfg.forcedIdr || hls_enabled)
-    {
-        av_opt_set(out.venc->priv_data, "forced-idr", "1", 0);
-        LOG_VERBOSE("Set forced-idr=1 (forces IDR frames at GOP boundaries)");
-    }
-
-    // HLS-specific: always enable strict_gop for segment alignment
-    if (hls_enabled)
-    {
-        av_opt_set(out.venc->priv_data, "strict_gop", "1", 0);
-        LOG_INFO("HLS: GOP size=%d frames (%.2f sec), forced-idr=1, strict_gop=1, no-scenecut=1",
-                 gop_size_frames, (double)gop_size_frames * fr.den / fr.num);
-        LOG_INFO("Expected: I-frame every %d frames, P/B-frames in between (max_b_frames=%d)",
-                 gop_size_frames, cfg.bframes);
-    }
-
-    if (outputHDR)
-    {
-        av_opt_set(out.venc->priv_data, "profile", "main10", 0);
+        av_opt_set(out.venc->priv_data, "profile", output10Bit ? "main10" : "main", 0);
     }
     else
     {
-        av_opt_set(out.venc->priv_data, "profile", "main", 0);
+        // Software fallback (e.g., libx265)
+        out.venc->bit_rate = target_bitrate;
+        if (cfg.scThreshold >= 0)
+        {
+            av_opt_set_int(out.venc->priv_data, "sc_threshold", cfg.scThreshold, 0);
+        }
+        av_opt_set(out.venc->priv_data, "profile", output10Bit ? "main10" : "main", 0);
     }
 
     AVBufferRef *enc_hw_frames = nullptr;
@@ -467,28 +513,30 @@ AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, Outp
             throw std::runtime_error("av_hwframe_ctx_alloc failed for encoder");
         AVHWFramesContext *fctx = (AVHWFramesContext *)enc_hw_frames->data;
         fctx->format = AV_PIX_FMT_CUDA;
-        fctx->sw_format = outputHDR ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
+        fctx->sw_format = output10Bit ? AV_PIX_FMT_P010LE : AV_PIX_FMT_NV12;
         fctx->width = dstW;
         fctx->height = dstH;
-        // Optimized pool size for VRAM efficiency (reduced from 96 to 32)
-        // Balanced for all resolutions: keeps 8K encoding under 8GB VRAM budget
-        // 32 frames @ 8K (7680x4320 P010) = ~3.2GB, @ 4K = ~800MB
-        fctx->initial_pool_size = 32;
+        // Ensure surface pool covers lookahead + B-frame reorder + async_depth + headroom
+        int required_pool = effective_lookahead + std::max(0, cfg.bframes) + effective_async_depth + 8;
+        fctx->initial_pool_size = std::max(required_pool, is_above_4k ? 20 : 32);
         ff_check(av_hwframe_ctx_init(enc_hw_frames), "init encoder hwframe ctx");
         out.venc->hw_frames_ctx = av_buffer_ref(enc_hw_frames);
     }
 
     ff_check(avcodec_open2(out.venc, out.venc->codec, nullptr), "open encoder");
-    LOG_VERBOSE("Pipeline: decode=%s, colorspace+scale+pack=%s\n",
+    LOG_VERBOSE("Pipeline: decode=%s, colorspace+scale+pack=%s, out_format=%s, matrix=%s",
                 (in.vdec->hw_device_ctx ? "GPU(NVDEC)" : "CPU"),
-                (use_cuda_path ? "GPU(RTX/CUDA)" : "CPU(SWS)"));
+                (use_cuda_path ? "GPU(RTX/CUDA zero-copy)" : "CPU(SWS)"),
+                (output10Bit ? "P010(10-bit)" : "NV12(8-bit)"),
+                color_matrix_name(outColorSpec.convParams.matrix));
 
     return enc_hw_frames;
 }
 
 // Configure stream metadata
 void configure_stream_metadata(InputContext &in, OutputContext &out, PipelineConfig &cfg,
-                               bool inputIsHDR, bool mux_is_isobmff, bool hls_enabled)
+                               bool inputIsHDR, const OutputColorSpec &outColorSpec,
+                               bool mux_is_isobmff, bool hls_enabled)
 {
     bool outputHDR = cfg.rtxCfg.enableTHDR || inputIsHDR;
 
@@ -514,29 +562,21 @@ void configure_stream_metadata(InputContext &in, OutputContext &out, PipelineCon
         {
             out.vstream->codecpar->codec_tag = 0;
         }
-        out.vstream->codecpar->color_range = AVCOL_RANGE_MPEG;
-        if (outputHDR)
+        out.vstream->codecpar->color_range = outColorSpec.range;
+        out.vstream->codecpar->color_trc = outColorSpec.trc;
+        out.vstream->codecpar->color_primaries = outColorSpec.primaries;
+        out.vstream->codecpar->color_space = outColorSpec.colorspace;
+        out.vstream->codecpar->chroma_location = outColorSpec.chromaLocation;
+
+        if (out.venc->sample_aspect_ratio.num > 0 && out.venc->sample_aspect_ratio.den > 0)
         {
-            if (inputIsHDR)
-            {
-                out.vstream->codecpar->color_trc = in.vst->codecpar->color_trc;
-                out.vstream->codecpar->color_primaries = in.vst->codecpar->color_primaries;
-                out.vstream->codecpar->color_space = in.vst->codecpar->color_space;
-            }
-            else
-            {
-                out.vstream->codecpar->color_trc = AVCOL_TRC_SMPTE2084;
-                out.vstream->codecpar->color_primaries = AVCOL_PRI_BT2020;
-                out.vstream->codecpar->color_space = AVCOL_SPC_BT2020_NCL;
-            }
-        }
-        else
-        {
-            out.vstream->codecpar->color_trc = AVCOL_TRC_BT709;
-            out.vstream->codecpar->color_primaries = AVCOL_PRI_BT709;
-            out.vstream->codecpar->color_space = AVCOL_SPC_BT709;
+            out.vstream->sample_aspect_ratio = out.venc->sample_aspect_ratio;
+            out.vstream->codecpar->sample_aspect_ratio = out.venc->sample_aspect_ratio;
         }
     }
+
+    // Preserve display rotation/orientation matrix (e.g., portrait smartphone videos)
+    copy_stream_display_matrix(in.vst, out.vstream);
 
     if (outputHDR)
     {

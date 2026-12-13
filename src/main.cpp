@@ -409,15 +409,15 @@ int run_pipeline(PipelineConfig cfg)
 
         // A2R10G10B10 -> P010 for NVENC
         // In this pipeline, the RTX output maps to A2R10G10B10; prefer doing P010 conversion on GPU when possible.
-        int effScale = cfg.rtxCfg.enableVSR ? cfg.rtxCfg.scaleFactor : 1;
-        int dstW = in.vdec->width * effScale;
-        int dstH = in.vdec->height * effScale;
+        float effScale = cfg.rtxCfg.enableVSR ? cfg.rtxCfg.scaleFactor : 1.0f;
+        int dstW = ((int)std::round(in.vdec->width * effScale) / 2) * 2;
+        int dstH = ((int)std::round(in.vdec->height * effScale) / 2) * 2;
         SwsContext *sws_to_p010 = nullptr; // CPU fallback
         bool use_cuda_path = (in.vdec->hw_device_ctx != nullptr) && !cfg.cpuOnly;
 
         // Stage 6: Calculate output dimensions and setup muxer format
         LOG_VERBOSE("Processing path: %s", use_cuda_path ? "GPU (CUDA)" : "CPU");
-        LOG_VERBOSE("Output resolution: %dx%d (scale factor: %d)", dstW, dstH, effScale);
+        LOG_VERBOSE("Output resolution: %dx%d (scale factor: %.2f)", dstW, dstH, effScale);
         std::string muxer_name = (out.fmt && out.fmt->oformat && out.fmt->oformat->name)
                                      ? out.fmt->oformat->name
                                      : "";

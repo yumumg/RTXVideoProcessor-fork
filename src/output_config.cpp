@@ -156,7 +156,7 @@ static int64_t calculate_smart_bitrate(const InputContext &in, const PipelineCon
                     in.vst->codecpar->codec_id == AV_CODEC_ID_H265);
 
     // Check features
-    bool has_upscale = cfg.rtxCfg.enableVSR;
+    bool has_upscale = cfg.rtxCfg.enableVSR && (cfg.rtxCfg.scaleFactor > 1.05f);
     bool has_thdr = cfg.rtxCfg.enableTHDR;
 
     // Base multiplier from config

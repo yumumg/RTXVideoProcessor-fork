@@ -47,8 +47,9 @@ bool RTXProcessor::initialize(int gpuIndex, const RTXProcessConfig &cfg, uint32_
     m_cfg = cfg;
     m_srcW = srcW;
     m_srcH = srcH;
-    m_dstW = srcW * (cfg.enableVSR ? cfg.scaleFactor : 1);
-    m_dstH = srcH * (cfg.enableVSR ? cfg.scaleFactor : 1);
+    float scale = cfg.enableVSR ? cfg.scaleFactor : 1.0f;
+    m_dstW = ((uint32_t)std::round(srcW * scale) / 2) * 2;
+    m_dstH = ((uint32_t)std::round(srcH * scale) / 2) * 2;
 
     if (!initCuda(gpuIndex))
     {
@@ -586,8 +587,9 @@ bool RTXProcessor::initializeWithContext(CUcontext externalCtx, const RTXProcess
     m_cfg = cfg;
     m_srcW = srcW;
     m_srcH = srcH;
-    m_dstW = srcW * (cfg.enableVSR ? cfg.scaleFactor : 1);
-    m_dstH = srcH * (cfg.enableVSR ? cfg.scaleFactor : 1);
+    float scale = cfg.enableVSR ? cfg.scaleFactor : 1.0f;
+    m_dstW = ((uint32_t)std::round(srcW * scale) / 2) * 2;
+    m_dstH = ((uint32_t)std::round(srcH * scale) / 2) * 2;
 
     m_ctx = externalCtx;
     m_externalCtx = true;

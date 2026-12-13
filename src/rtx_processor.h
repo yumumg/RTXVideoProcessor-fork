@@ -20,7 +20,7 @@ struct RTXProcessConfig
     bool enableTHDR = true;
     bool inputIsHDR = false; // True for PQ/HLG transfer (HDR10, Dolby Vision, HLG)
     int vsrQuality = 4;  // 1..4 (4=highest)
-    int scaleFactor = 2; // 2x
+    float scaleFactor = 2.0f; // Scale factor (e.g. 1.0, 1.5, 2.0)
     // TrueHDR defaults per sample
     int thdrContrast = 100;
     int thdrSaturation = 100;

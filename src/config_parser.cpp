@@ -78,6 +78,23 @@ static int64_t get_env_int64(const char *name, int64_t default_value)
     }
 }
 
+// Helper function: get environment variable as float with default
+static float get_env_float(const char *name, float default_value)
+{
+    const char *value = std::getenv(name);
+    if (!value)
+        return default_value;
+    try
+    {
+        return std::stof(value);
+    }
+    catch (...)
+    {
+        fprintf(stderr, "Warning: Invalid float value for %s: %s (using default: %f)\n", name, value, default_value);
+        return default_value;
+    }
+}
+
 // Helper function: get environment variable as boolean (1/true/yes = true, 0/false/no = false)
 static bool get_env_bool(const char *name, bool default_value)
 {
@@ -110,8 +127,9 @@ void print_help(const char *argv0)
     fprintf(stderr, "  -d, --debug Enable debug logging\n");
     fprintf(stderr, "  --cpu         Bypass GPU for video processing pipeline other than RTX processing\n");
     fprintf(stderr, "\nVSR options:\n");
-    fprintf(stderr, "  --no-vsr      Disable VSR (env: RTX_NO_VSR=1)\n");
+    fprintf(stderr, "  --no-vsr          Disable VSR (env: RTX_NO_VSR=1)\n");
     fprintf(stderr, "  --vsr-quality     Set VSR quality, default 4 (env: RTX_VSR_QUALITY)\n");
+    fprintf(stderr, "  --scale, --vsr-scale Set scale factor, default 2.0 (e.g. 1.0 for repair, 1.5, 2.0) (env: RTX_SCALE_FACTOR)\n");
     fprintf(stderr, "\nTHDR options:\n");
     fprintf(stderr, "  --no-thdr     Disable THDR (env: RTX_NO_THDR=1)\n");
     fprintf(stderr, "  --thdr-contrast   Set THDR contrast, default 125 (env: RTX_THDR_CONTRAST)\n");
@@ -707,6 +725,15 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
             }
             cfg->rtxCfg.vsrQuality = std::stoi(argv[++i]);
         }
+        else if (arg == "--scale" || arg == "--vsr-scale")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "%s requires a scale factor argument (e.g. 1.0, 1.5, 2.0)\n", arg.c_str());
+                exit(1);
+            }
+            cfg->rtxCfg.scaleFactor = std::stof(argv[++i]);
+        }
         // RTX THDR flags
         else if (arg == "--no-thdr")
         {
@@ -1084,6 +1111,19 @@ static void parse_simple_mode(int argc, char **argv, PipelineConfig *cfg)
                 exit(1);
             }
         }
+        else if (arg == "--scale" || arg == "--vsr-scale")
+        {
+            if (i + 1 < argc)
+            {
+                cfg->rtxCfg.scaleFactor = std::stof(argv[++i]);
+            }
+            else
+            {
+                fprintf(stderr, "Missing argument for %s\n", arg.c_str());
+                print_help(argv[0]);
+                exit(1);
+            }
+        }
 
         // THDR
         else if (arg == "--no-thdr")
@@ -1307,7 +1347,7 @@ void parse_arguments(int argc, char **argv, PipelineConfig *cfg)
     // Set default values (with environment variable overrides)
     // Command-line flags will override these
     cfg->rtxCfg.enableVSR = !get_env_bool("RTX_NO_VSR", false);
-    cfg->rtxCfg.scaleFactor = 2;
+    cfg->rtxCfg.scaleFactor = get_env_float("RTX_SCALE_FACTOR", 2.0f);
     cfg->rtxCfg.vsrQuality = get_env_int("RTX_VSR_QUALITY", 4);
 
     cfg->rtxCfg.enableTHDR = !get_env_bool("RTX_NO_THDR", false);

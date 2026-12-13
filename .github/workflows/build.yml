@@ -205,7 +205,8 @@ jobs:
           )) {
             if (-not (Test-Path $req)) { throw "RTX Video SDK is incomplete, missing: $req" }
           }
-          "NV_RTX_VIDEO_SDK=$rtxRoot" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $rtxRootPath = $rtxRoot.Replace('\', '/')
+          "NV_RTX_VIDEO_SDK=$rtxRootPath" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
           $codecDir = Get-SdkArchive -Name 'Video_Codec_SDK' -VariableName 'VIDEO_CODEC_SDK_URL' -AssetName 'Video_Codec_SDK.zip'
           $codecRoot = Resolve-SdkRoot $codecDir
@@ -224,7 +225,8 @@ jobs:
             throw "Video Codec SDK libraries nvcuvid.lib and nvencodeapi.lib were not found under $codecRoot"
           }
           Write-Host "Video Codec SDK library directory: $codecLib"
-          "NV_VIDEO_CODEC_SDK=$codecRoot" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          $codecRootPath = $codecRoot.Replace('\', '/')
+          "NV_VIDEO_CODEC_SDK=$codecRootPath" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Configure CMake
         run: |
@@ -234,7 +236,7 @@ jobs:
             -A x64 `
             "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
             "-DVCPKG_TARGET_TRIPLET=x64-windows" `
-            "-DCMAKE_CUDA_ARCHITECTURES=86" `
+            "-DCMAKE_CUDA_ARCHITECTURES=75;86;89" `
             "-DUSE_STATIC_FFMPEG=OFF"
 
       - name: Build Release

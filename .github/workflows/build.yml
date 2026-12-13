@@ -109,7 +109,7 @@ jobs:
               throw "Download of $Name failed or produced an empty file. Check the URL/asset and try again."
             }
 
-            Write-Host "Downloaded $Name: $((Get-Item $archive).Length) bytes"
+            Write-Host ("Downloaded {0}: {1} bytes" -f $Name, (Get-Item $archive).Length)
             $extractDir = Join-Path $destDir $Name
             New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
             Write-Host "Extracting $archive ..."

@@ -1,0 +1,192 @@
+name: Build RTXVideoProcessor (sm_86)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CUDA_VERSION: '12.8.1'
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit 12.8 (network, minimal packages)
+        uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: ${{ env.CUDA_VERSION }}
+          method: 'network'
+          sub-packages: '["nvcc","cudart","cudart_dev"]'
+
+      - name: Check toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          nvcc --version
+          cmake --version
+          if (-not $env:VCPKG_ROOT) {
+            if (Test-Path 'C:\vcpkg') {
+              $env:VCPKG_ROOT = 'C:\vcpkg'
+              "VCPKG_ROOT=$env:VCPKG_ROOT" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+            }
+          }
+          if (-not $env:VCPKG_ROOT -or -not (Test-Path "$env:VCPKG_ROOT\vcpkg.exe")) {
+            throw 'vcpkg not found'
+          }
+          Write-Host "VCPKG_ROOT=$env:VCPKG_ROOT"
+          & "$env:VCPKG_ROOT\vcpkg.exe" version
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: C:\Users\runneradmin\AppData\Local\vcpkg\archives
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            vcpkg-${{ runner.os }}-
+
+      - name: Install dependencies (vcpkg manifest)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows
+
+      - name: Download NVIDIA SDKs
+        env:
+          RTX_VIDEO_SDK_URL: ${{ vars.RTX_VIDEO_SDK_URL }}
+          VIDEO_CODEC_SDK_URL: ${{ vars.VIDEO_CODEC_SDK_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          function Get-SdkArchive {
+            param(
+              [string]$Name,
+              [string]$VariableName,
+              [string]$AssetName
+            )
+            $url = (Get-Item "env:$VariableName" -ErrorAction SilentlyContinue).Value
+            if (-not $url) {
+              Write-Host "Variable $VariableName is empty, trying same-repo latest release asset $AssetName ..."
+              $headers = @{
+                Authorization = "Bearer $env:GITHUB_TOKEN"
+                'User-Agent'   = 'gha'
+              }
+              $release = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/latest"
+              $asset = $release.assets | Where-Object { $_.name -eq $AssetName } | Select-Object -First 1
+              if (-not $asset) {
+                throw "$AssetName could not be found in the latest release. Either set the repository variable $VariableName to a direct download URL of the SDK archive, or upload the SDK archive as a release asset named '$AssetName' in this repository."
+              }
+              $url = $asset.browser_download_url
+            }
+            Write-Host "Downloading $Name from $url"
+            $destDir = Join-Path (Join-Path $env:GITHUB_WORKSPACE '.ci') 'sdks'
+            New-Item -ItemType Directory -Force -Path $destDir | Out-Null
+            $archive = Join-Path $destDir "$Name.$([System.IO.Path]::GetExtension([Uri]::new($url).AbsolutePath))"
+            Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
+            $extractDir = Join-Path $destDir $Name
+            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+            Write-Host "Extracting $archive ..."
+            & tar -xf $archive -C $extractDir 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+              if (Test-Path $sevenZip) {
+                & $sevenZip x $archive "-o$extractDir" -y | Out-Null
+              } else {
+                Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+              }
+            }
+            return $extractDir
+          }
+
+          function Resolve-SdkRoot {
+            param([string]$Dir)
+            $candidates = Get-ChildItem $Dir -Directory -Recurse -Depth 3 | Where-Object {
+              (Test-Path (Join-Path $_.FullName 'include')) -or
+              (Test-Path (Join-Path $_.FullName 'Interface'))
+            }
+            $root = $candidates | Where-Object {
+              (Test-Path (Join-Path $_.FullName 'include')) -and
+              (Test-Path (Join-Path $_.FullName 'lib'))
+            } | Select-Object -First 1
+            if (-not $root) { $root = $candidates | Select-Object -First 1 }
+            if (-not $root) { throw "Could not locate SDK root under $Dir (no 'include' or 'Interface' directory)" }
+            return $root.FullName
+          }
+
+          $rtxDir = Get-SdkArchive -Name 'RTX_Video_SDK' -VariableName 'RTX_VIDEO_SDK_URL' -AssetName 'RTX_Video_SDK.zip'
+          $rtxRoot = Resolve-SdkRoot $rtxDir
+          Write-Host "RTX Video SDK root: $rtxRoot"
+          foreach ($req in @(
+            "$rtxRoot\include",
+            "$rtxRoot\lib",
+            "$rtxRoot\samples\RTX_Video_API\rtx_video_api_cuda_impl.cpp",
+            "$rtxRoot\bin\Windows\x64\rel\nvngx_vsr.dll",
+            "$rtxRoot\bin\Windows\x64\rel\nvngx_truehdr.dll"
+          )) {
+            if (-not (Test-Path $req)) { throw "RTX Video SDK is incomplete, missing: $req" }
+          }
+          "NV_RTX_VIDEO_SDK=$rtxRoot" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+          $codecDir = Get-SdkArchive -Name 'Video_Codec_SDK' -VariableName 'VIDEO_CODEC_SDK_URL' -AssetName 'Video_Codec_SDK.zip'
+          $codecRoot = Resolve-SdkRoot $codecDir
+          Write-Host "Video Codec SDK root: $codecRoot"
+          foreach ($req in @(
+            "$codecRoot\Interface",
+            "$codecRoot\Lib\x64\nvcuvid.lib",
+            "$codecRoot\Lib\x64\nvencodeapi.lib"
+          )) {
+            if (-not (Test-Path $req)) { throw "Video Codec SDK is incomplete, missing: $req" }
+          }
+          "NV_VIDEO_CODEC_SDK=$codecRoot" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Configure CMake
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -S . -B build `
+            -G "Visual Studio 17 2022" `
+            -A x64 `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake" `
+            "-DVCPKG_TARGET_TRIPLET=x64-windows" `
+            "-DCMAKE_CUDA_ARCHITECTURES=86" `
+            "-DUSE_STATIC_FFMPEG=OFF"
+
+      - name: Build Release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build --config Release --parallel
+
+      - name: Package
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = "$pwd\build\Release"
+          $package = "$pwd\package"
+          if (-not (Test-Path "$release\RTXVideoProcessor.exe")) {
+            throw 'RTXVideoProcessor.exe was not generated'
+          }
+          New-Item -ItemType Directory -Force -Path $package | Out-Null
+          Copy-Item "$release\*" $package -Recurse -Force
+
+          $ffmpegBin = "$env:VCPKG_ROOT\installed\x64-windows\bin"
+          if (Test-Path $ffmpegBin) {
+            Copy-Item "$ffmpegBin\*.dll" $package -Force -ErrorAction SilentlyContinue
+          }
+
+          Write-Host 'Package contents:'
+          Get-ChildItem $package | Select-Object Name, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RTXVideoProcessor-sm86
+          path: package
+          if-no-files-found: error
+          retention-days: 14

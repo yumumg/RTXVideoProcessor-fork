@@ -127,6 +127,10 @@ jobs:
 
           function Resolve-SdkRoot {
             param([string]$Dir)
+            if ((Test-Path (Join-Path $Dir 'include')) -or
+                (Test-Path (Join-Path $Dir 'Interface'))) {
+              return (Resolve-Path $Dir).Path
+            }
             $candidates = Get-ChildItem $Dir -Directory -Recurse -Depth 3 | Where-Object {
               (Test-Path (Join-Path $_.FullName 'include')) -or
               (Test-Path (Join-Path $_.FullName 'Interface'))
@@ -157,13 +161,20 @@ jobs:
           $codecDir = Get-SdkArchive -Name 'Video_Codec_SDK' -VariableName 'VIDEO_CODEC_SDK_URL' -AssetName 'Video_Codec_SDK.zip'
           $codecRoot = Resolve-SdkRoot $codecDir
           Write-Host "Video Codec SDK root: $codecRoot"
-          foreach ($req in @(
-            "$codecRoot\Interface",
-            "$codecRoot\Lib\x64\nvcuvid.lib",
-            "$codecRoot\Lib\x64\nvencodeapi.lib"
-          )) {
-            if (-not (Test-Path $req)) { throw "Video Codec SDK is incomplete, missing: $req" }
+          if (-not (Test-Path "$codecRoot\Interface")) {
+            throw "Video Codec SDK is incomplete, missing: $codecRoot\Interface"
           }
+          $codecLib = @(
+            "$codecRoot\Lib\x64",
+            "$codecRoot\Lib\win\x64",
+            "$codecRoot\lib\x64"
+          ) | Where-Object {
+            (Test-Path "$_\nvcuvid.lib") -and (Test-Path "$_\nvencodeapi.lib")
+          } | Select-Object -First 1
+          if (-not $codecLib) {
+            throw "Video Codec SDK libraries nvcuvid.lib and nvencodeapi.lib were not found under $codecRoot"
+          }
+          Write-Host "Video Codec SDK library directory: $codecLib"
           "NV_VIDEO_CODEC_SDK=$codecRoot" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - name: Configure CMake

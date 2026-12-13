@@ -341,6 +341,14 @@ AVBufferRef *configure_video_encoder(PipelineConfig &cfg, InputContext &in, Outp
     }
 
     int64_t target_bitrate = calculate_smart_bitrate(in, cfg, inputIsHDR);
+
+    // If explicit target bitrate was provided but rate control is still default constqp, switch to VBR
+    if (cfg.targetBitrate > 0 && cfg.rc == "constqp")
+    {
+        cfg.rc = "vbr";
+        LOG_INFO("Explicit target bitrate (%.2f Mbps) specified, switching rate control to VBR", cfg.targetBitrate / 1000000.0);
+    }
+
     if (cfg.gopFrames >= 0)
     {
         LOG_VERBOSE("Encoder settings - tune: %s, preset: %s, rc: %s, qp: %d, gop: %d frames (via -g), bframes: %d",

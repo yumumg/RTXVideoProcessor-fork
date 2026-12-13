@@ -750,6 +750,124 @@ static void parse_compatibility_mode(int argc, char **argv, PipelineConfig *cfg)
             }
             cfg->rtxCfg.thdrMaxLuminance = std::stoi(argv[++i]);
         }
+        // NVENC options in compatibility mode
+        else if (arg == "--nvenc-tune")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-tune requires an argument\n");
+                exit(1);
+            }
+            cfg->tune = argv[++i];
+        }
+        else if (arg == "--nvenc-preset")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-preset requires an argument\n");
+                exit(1);
+            }
+            cfg->preset = argv[++i];
+        }
+        else if (arg == "--nvenc-rc")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-rc requires an argument\n");
+                exit(1);
+            }
+            cfg->rc = argv[++i];
+        }
+        else if (arg == "--nvenc-gop")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-gop requires an argument\n");
+                exit(1);
+            }
+            cfg->gop = std::stoi(argv[++i]);
+        }
+        else if (arg == "--nvenc-bframes")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-bframes requires an argument\n");
+                exit(1);
+            }
+            cfg->bframes = std::stoi(argv[++i]);
+        }
+        else if (arg == "--nvenc-qp" || arg == "-qp")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "%s requires an argument\n", arg.c_str());
+                exit(1);
+            }
+            cfg->qp = std::stoi(argv[++i]);
+        }
+        else if (arg == "--nvenc-bitrate-multiplier")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "--nvenc-bitrate-multiplier requires an argument\n");
+                exit(1);
+            }
+            cfg->targetBitrateMultiplier = std::stoi(argv[++i]);
+        }
+        else if (arg == "--nvenc-bitrate" || arg == "-b:v" || arg == "-b:v:0" || arg == "-b")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "%s requires an argument\n", arg.c_str());
+                exit(1);
+            }
+            std::string val = argv[++i];
+            double mbps = 0;
+            if (val.back() == 'M' || val.back() == 'm')
+            {
+                mbps = std::stod(val.substr(0, val.size() - 1));
+            }
+            else if (val.back() == 'K' || val.back() == 'k')
+            {
+                mbps = std::stod(val.substr(0, val.size() - 1)) / 1000.0;
+            }
+            else
+            {
+                double v = std::stod(val);
+                if (v > 10000)
+                    mbps = v / 1000000.0;
+                else
+                    mbps = v;
+            }
+            cfg->targetBitrate = (int64_t)(mbps * 1000000);
+        }
+        else if (arg == "--nvenc-maxrate" || arg == "-maxrate" || arg == "-maxrate:v")
+        {
+            if (i + 1 >= argc)
+            {
+                fprintf(stderr, "%s requires an argument\n", arg.c_str());
+                exit(1);
+            }
+            std::string val = argv[++i];
+            double mbps = 0;
+            if (val.back() == 'M' || val.back() == 'm')
+            {
+                mbps = std::stod(val.substr(0, val.size() - 1));
+            }
+            else if (val.back() == 'K' || val.back() == 'k')
+            {
+                mbps = std::stod(val.substr(0, val.size() - 1)) / 1000.0;
+            }
+            else
+            {
+                double v = std::stod(val);
+                if (v > 10000)
+                    mbps = v / 1000000.0;
+                else
+                    mbps = v;
+            }
+            cfg->maxBitrate = (int64_t)(mbps * 1000000);
+        }
         // Detect output path: file extensions or pipe/stdout
         if (endsWith(arg, ".m3u8") || endsWith(arg, ".mp4") || endsWith(arg, ".mkv") ||
             arg == "-" || arg == "pipe:" || arg == "pipe:1")
